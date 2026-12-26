@@ -80,8 +80,11 @@ pub(crate) struct App {
     pub(crate) map_mat_folder: String,
     /// Rooms still being decoded by the pool.
     pub(crate) map_room_loading: usize,
-    /// Fit the view once the pending world rooms finish loading.
+    /// Finish the pending room batch: load nearby props once decoding is done.
     pub(crate) map_auto_fit: bool,
+    /// Keep loading the nearest room window as the camera travels the world.
+    pub(crate) map_room_stream: bool,
+    pub(crate) map_room_anchor: Option<[f32; 3]>,
     pub(crate) map_room_tex: Option<egui::TextureHandle>,
     pub(crate) map_room_cam: Option<MapRoomCam>,
     /// True when `map_room_tex` was rendered at reduced resolution while the
@@ -91,6 +94,7 @@ pub(crate) struct App {
     /// scroll events so the full-res pass runs once, when input stops).
     pub(crate) map_interact_until: Option<Instant>,
     pub(crate) map_show_meshes: bool,
+    pub(crate) map_show_markers: bool,
     pub(crate) map_show_log: bool,
     pub(crate) map_tex_override: Option<(String, Arc<texmap::TexImage>)>,
     /// Material name (roommat key) -> diffuse binding, merged over rooms.
@@ -232,11 +236,14 @@ impl App {
             map_mat_folder: String::new(),
             map_room_loading: 0,
             map_auto_fit: false,
+            map_room_stream: false,
+            map_room_anchor: None,
             map_room_tex: None,
             map_room_cam: None,
             map_room_low: false,
             map_interact_until: None,
             map_show_meshes: true,
+            map_show_markers: true,
             map_show_log: false,
             map_tex_override: None,
             map_mat_defs: HashMap::new(),

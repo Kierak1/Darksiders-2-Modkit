@@ -25,6 +25,20 @@ pub(crate) type DecodedRoom = (
 /// A triangle with optional per-corner UVs (room/prop raster input).
 pub(crate) type TriWithUv = ([[f32; 3]; 3], Option<[[f32; 2]; 3]>);
 
+const MAX_MAP_COORD: f32 = 1.0e9;
+const MAX_ROOM_LOCAL_COORD: f32 = 1.0e7 + 16.0;
+const MAP_ROOM_BUDGET: usize = 24;
+const MAP_PROP_BUDGET: usize = 256;
+
+fn finite_sphere_bounds(center: [f32; 3], radius: f32) -> Option<([f32; 3], [f32; 3])> {
+    if !radius.is_finite() || radius < 0.0 || !center.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let lo = [0, 1, 2].map(|k| center[k] - radius);
+    let hi = [0, 1, 2].map(|k| center[k] + radius);
+    (lo.iter().chain(&hi).all(|v| v.is_finite())).then_some((lo, hi))
+}
+
 /// Map-view camera cache key: `(yaw, pitch, dist, target, screen size)`.
 pub(crate) type MapRoomCam = (f32, f32, f32, [f32; 3], [usize; 2]);
 
@@ -163,7 +177,47 @@ impl PropLayer {
 
 impl RoomLayer {
     fn new(room: &roommesh::RoomMesh) -> Self {
-        let tris = room.triangles_with_uv();
+        let mut tris: Vec<TriWithUv> = Vec::new();
+        let mut batch_ranges = Vec::with_capacity(room.batches.len());
+        let mut batch_fps = Vec::with_capacity(room.batches.len());
+        for b in &room.batches {
+            let start = tris.len();
+            let uv_ok = b.uvs.len() >= b.positions.len();
+            let mut accepted_indices = Vec::new();
+            for t in b.indices.as_chunks::<3>().0 {
+                let (a, b2, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+                if a >= b.positions.len() || b2 >= b.positions.len() || c >= b.positions.len() {
+                    continue;
+                }
+                let local = [b.positions[a], b.positions[b2], b.positions[c]];
+                if !local.iter().all(|p| {
+                    p.iter()
+                        .all(|v| v.is_finite() && v.abs() <= MAX_ROOM_LOCAL_COORD)
+                }) {
+                    continue;
+                }
+                let p = [
+                    room.world_position(local[0]),
+                    room.world_position(local[1]),
+                    room.world_position(local[2]),
+                ];
+                if !p
+                    .iter()
+                    .all(|p| p.iter().all(|v| v.is_finite() && v.abs() <= MAX_MAP_COORD))
+                {
+                    continue;
+                }
+                let uv = uv_ok.then(|| [b.uvs[a], b.uvs[b2], b.uvs[c]]);
+                tris.push((p, uv));
+                accepted_indices.extend_from_slice(t);
+            }
+            batch_ranges.push((start, tris.len()));
+            batch_fps.push(if accepted_indices.is_empty() {
+                roommat::Fingerprint::new()
+            } else {
+                roommat::fingerprint(&b.positions, &accepted_indices)
+            });
+        }
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
         for (p, _) in &tris {
             for v in p {
@@ -174,7 +228,15 @@ impl RoomLayer {
             }
         }
         let center = if tris.is_empty() {
-            room.origin
+            if room
+                .origin
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= MAX_MAP_COORD)
+            {
+                room.origin
+            } else {
+                [0.0; 3]
+            }
         } else {
             [0, 1, 2].map(|k| (lo[k] + hi[k]) * 0.5)
         };
@@ -185,15 +247,6 @@ impl RoomLayer {
                 .map(|k| (hi[k] - center[k]).abs())
                 .fold(0.0f32, f32::max)
         };
-        let mut batch_ranges = Vec::with_capacity(room.batches.len());
-        let mut batch_fps = Vec::with_capacity(room.batches.len());
-        let mut at = 0usize;
-        for b in &room.batches {
-            let n = b.indices.as_chunks::<3>().0.len();
-            batch_ranges.push((at, at + n));
-            batch_fps.push(roommat::fingerprint(&b.positions, &b.indices));
-            at += n;
-        }
         let tri_colors = vec![None; tris.len()];
         let tri_tex = vec![u32::MAX; tris.len()];
         Self {
@@ -745,22 +798,81 @@ impl App {
             Ok(a) => a,
             Err(e) => return e,
         };
-        self.map_rooms.clear();
-        self.map_room_rx = None;
-        let mut jobs: Vec<(String, String)> = Vec::new();
-        let mut missing = Vec::new();
+        let names: Vec<(String, [f32; 3])> = self
+            .map_objects
+            .iter()
+            .filter(|o| o.position.iter().all(|v| v.is_finite()))
+            .map(|o| (o.name.to_lowercase(), o.position))
+            .filter(|(name, _)| !name.is_empty())
+            .collect();
+        let focus = worldmap::nearest_region(&wfile, w, self.cam_target);
+        let mut candidates: Vec<(f32, String, String)> = Vec::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut missing = 0usize;
         for r in &regions {
-            match Self::region_asset(&assets, &r.name) {
-                Some(full) => jobs.push((full.to_string(), format!("{} {}", r.id, r.name))),
-                None => missing.push(format!("{} {}", r.id, r.name)),
+            let Some(asset) = Self::region_asset(&assets, &r.name) else {
+                missing += 1;
+                continue;
+            };
+            let rn = r.name.to_lowercase();
+            let prefix = format!("{rn}_");
+            let mut best = (focus == Some(r.id)).then_some(0.0f32);
+            for (name, pos) in &names {
+                if name == &rn || name.starts_with(&prefix) {
+                    let d2 = (0..3)
+                        .map(|k| (pos[k] - self.cam_target[k]).powi(2))
+                        .sum::<f32>();
+                    if d2.is_finite() && best.is_none_or(|b| d2 < b) {
+                        best = Some(d2);
+                    }
+                }
+            }
+            let distance = best.unwrap_or(f32::INFINITY);
+            let label = format!("{} {}", r.id, r.name);
+            if let Some(&i) = seen.get(asset) {
+                if distance < candidates[i].0 {
+                    candidates[i].0 = distance;
+                    candidates[i].2 = label;
+                }
+            } else {
+                seen.insert(asset.to_string(), candidates.len());
+                candidates.push((distance, asset.to_string(), label));
             }
         }
-        let note = if missing.is_empty() {
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let available = candidates.len();
+        let jobs: Vec<(String, String)> = candidates
+            .into_iter()
+            .take(MAP_ROOM_BUDGET)
+            .map(|(_, asset, label)| (asset, label))
+            .collect();
+        let note = if missing == 0 {
             String::new()
         } else {
-            format!(", {} regions without asset", missing.len())
+            format!(", {missing} regions without asset")
         };
+
+        // A new window invalidates every presentation cache from the previous
+        // one; material definitions are rebuilt from the selected room results.
+        self.map_rooms.clear();
+        self.map_props.clear();
+        self.map_room_rx = None;
+        self.map_room_loading = 0;
+        self.map_auto_fit = false;
+        self.map_room_stream = false;
+        self.map_room_anchor = None;
+        self.map_room_cam = None;
+        self.map_room_tex = None;
+        self.map_room_low = false;
+        self.map_mat_defs.clear();
+        self.map_textures.clear();
+        self.map_tex_by_name.clear();
+        self.map_tex_loader.clear_cache();
+        self.map_tex_status = "loading room previews".into();
         if jobs.is_empty() {
+            self.map_materials = None;
+            self.map_mat_rx = None;
+            self.map_mat_folder.clear();
             return format!("no rooms to load{note}");
         }
         let Ok(data) = std::fs::read(self.media.join("manifest.bin")) else {
@@ -774,6 +886,8 @@ impl App {
         let total = jobs.len();
         self.map_room_loading = total;
         self.map_auto_fit = true;
+        self.map_room_stream = true;
+        self.map_room_anchor = Some(self.cam_target);
         self.map_room_cam = None;
         let m = std::sync::Arc::new(m);
         let media = self.media.clone();
@@ -802,6 +916,10 @@ impl App {
                     let _ = mtx.send(res);
                 });
             }
+        } else {
+            self.map_materials = None;
+            self.map_mat_rx = None;
+            self.map_mat_folder.clear();
         }
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -825,9 +943,34 @@ impl App {
         }
         drop(tx);
         format!(
-            "loading {total} rooms of {} regions on {threads} threads{note}",
+            "loading {total} nearby rooms (budget {MAP_ROOM_BUDGET}) of {available} matched assets / {} regions on {threads} threads{note}",
             regions.len()
         )
+    }
+
+    /// Replace the nearby room window when the view has travelled far enough.
+    fn maybe_stream_nearby_rooms(&mut self) {
+        if !self.map_room_stream || self.map_room_loading > 0 {
+            return;
+        }
+        let Some(anchor) = self.map_room_anchor else {
+            return;
+        };
+        if !self.cam_dist.is_finite()
+            || self.cam_dist <= 0.0
+            || !self.cam_target.iter().all(|v| v.is_finite())
+        {
+            return;
+        }
+        let threshold = (self.cam_dist * 1.5).max(5000.0);
+        let moved2: f32 = (0..3)
+            .map(|k| (self.cam_target[k] - anchor[k]).powi(2))
+            .sum();
+        if !moved2.is_finite() || moved2 < threshold * threshold {
+            return;
+        }
+        let msg = self.queue_world_rooms();
+        self.log(format!("map: stream {msg}"));
     }
 
     /// Append room results from the loader pool (non-blocking unless `block`).
@@ -858,12 +1001,16 @@ impl App {
             self.map_room_loading = self.map_room_loading.saturating_sub(1);
             match res {
                 Ok((name, room, mats, defs)) => {
-                    self.log(format!("map: room {name}: {} tris", room.triangles().len()));
                     self.map_mat_defs.extend(
                         defs.into_iter()
                             .map(|(n, d)| (roommat::material_key(&n), d)),
                     );
                     let mut layer = RoomLayer::new(&room);
+                    self.log(format!("map: room {name}: {} tris", layer.tris.len()));
+                    if layer.tris.is_empty() {
+                        self.log(format!("map: room {name} skipped: no finite triangles"));
+                        continue;
+                    }
                     layer.mats = mats;
                     if let Some(db) = &self.map_materials {
                         layer.apply_materials(db);
@@ -878,11 +1025,10 @@ impl App {
             self.map_room_loading = 0;
         }
         if self.map_room_loading == 0 {
-            if self.map_auto_fit && !self.map_rooms.is_empty() {
+            if self.map_auto_fit {
                 self.map_auto_fit = false;
                 let msg = self.load_props();
                 self.log(format!("map: {msg}"));
-                self.fit_view();
             }
             // If textures were invalidated while workers were busy, reload now
             // that they can no longer clobber the table.
@@ -944,7 +1090,7 @@ impl App {
         if self.map_mat_rx.is_some() {
             return format!("material scan of {} still running", self.map_mat_folder);
         }
-        "err: no material database (load world rooms first)".into()
+        "err: no material database (load nearby rooms first)".into()
     }
 
     /// Resolve every known material's diffuse DDS and bind it per batch.
@@ -970,10 +1116,17 @@ impl App {
         let Ok(m) = manifest::parse(&data) else {
             return "err: bad manifest.bin".into();
         };
-        let imgs = self.map_tex_loader.load_many(&self.media, &m, &names);
+        let imgs = self
+            .map_tex_loader
+            .load_many_preview(&self.media, &m, &names, 512);
         let mut bound = 0usize;
+        let mut newly_bound = 0usize;
         for (key, def) in &defs {
-            if def.diffuse.is_empty() || self.map_tex_by_name.contains_key(key) {
+            if def.diffuse.is_empty() {
+                continue;
+            }
+            if self.map_tex_by_name.contains_key(key) {
+                bound += 1;
                 continue;
             }
             let Some(img) = imgs.get(&def.diffuse) else {
@@ -983,16 +1136,18 @@ impl App {
             self.map_textures.push(img.clone());
             self.map_tex_by_name.insert(key.clone(), id);
             bound += 1;
+            newly_bound += 1;
         }
         for layer in &mut self.map_rooms {
             layer.apply_textures(&self.map_tex_by_name);
         }
         self.map_room_cam = None;
         self.map_tex_status = format!(
-            "{} diffuse names, {} decoded, {} materials bound, {} textures bound",
+            "{} diffuse names, {} decoded, {} materials bound ({} new), {} textures bound",
             names.len(),
             imgs.len(),
             bound,
+            newly_bound,
             self.map_tex_by_name.len()
         );
         self.map_tex_status.clone()
@@ -1001,7 +1156,7 @@ impl App {
     /// Drop cached texture indexes/images/bindings after a texture asset was
     /// rewritten; reload now when no room workers are still appending textures.
     pub(crate) fn invalidate_map_textures(&mut self) {
-        self.map_tex_loader = texmap::TextureLoader::default();
+        self.map_tex_loader.clear_cache();
         self.map_textures.clear();
         self.map_tex_by_name.clear();
         for room in &mut self.map_rooms {
@@ -1043,10 +1198,20 @@ impl App {
         self.map_room_rx = None;
         self.map_room_loading = 0;
         self.map_auto_fit = false;
+        self.map_room_stream = false;
+        self.map_room_anchor = None;
         self.map_room_tex = None;
         self.map_room_cam = None;
         self.map_room_low = false;
         self.map_interact_until = None;
+        self.map_mat_defs.clear();
+        self.map_textures.clear();
+        self.map_tex_by_name.clear();
+        self.map_tex_loader.clear_cache();
+        self.map_tex_status.clear();
+        self.map_materials = None;
+        self.map_mat_rx = None;
+        self.map_mat_folder.clear();
     }
 
     /// Match the filter against the maps package's environment assets.
@@ -1092,19 +1257,24 @@ impl App {
         };
         match decode_room_asset(&self.media, &m, asset) {
             Ok((full, room, mats, defs)) => {
-                let uv_count = room
-                    .triangles_with_uv()
-                    .iter()
-                    .filter(|(_, uv)| uv.is_some())
-                    .count();
                 self.map_rooms.clear();
                 self.map_room_rx = None;
                 self.map_room_loading = 0;
+                self.map_auto_fit = false;
+                self.map_room_stream = false;
+                self.map_room_anchor = None;
+                self.map_props.clear();
+                self.map_mat_defs.clear();
+                self.map_textures.clear();
+                self.map_tex_by_name.clear();
+                self.map_tex_loader.clear_cache();
+                self.map_tex_status = "single room".into();
                 self.map_mat_defs.extend(
                     defs.into_iter()
                         .map(|(n, d)| (roommat::material_key(&n), d)),
                 );
                 let mut layer = RoomLayer::new(&room);
+                let uv_count = layer.tris.iter().filter(|(_, uv)| uv.is_some()).count();
                 layer.mats = mats;
                 if let Some(db) = &self.map_materials {
                     layer.apply_materials(db);
@@ -1209,13 +1379,14 @@ impl App {
         let mut tris = 0usize;
         let mut textured = 0usize;
         let mut uvs = 0usize;
+        let mesh_names: Vec<String> = decoded.iter().map(|p| p.name.to_lowercase()).collect();
+        let mut matches: Vec<(f32, usize, usize)> = Vec::new();
         for obj_idx in 0..self.map_objects.len() {
             if self.map_objects[obj_idx].class != "StaticObject" {
                 continue;
             }
             let lower = self.map_objects[obj_idx].name.to_lowercase();
-            let mesh = decoded.iter().find(|p| {
-                let rec = p.name.to_lowercase();
+            let mesh_idx = mesh_names.iter().position(|rec| {
                 rec.starts_with(&lower) || {
                     let mut base = lower.as_str();
                     while let Some(pos) = base.rfind('_') {
@@ -1227,8 +1398,23 @@ impl App {
                     false
                 }
             });
-            let Some(mesh) = mesh else { continue };
+            let Some(mesh_idx) = mesh_idx else {
+                continue;
+            };
             let obj = &self.map_objects[obj_idx];
+            let edit = self.map_edits.get(&obj_idx);
+            let pos = edit.map(|e| e.pos).unwrap_or(obj.position);
+            let d2: f32 = (0..3).map(|k| (pos[k] - self.cam_target[k]).powi(2)).sum();
+            if !d2.is_finite() {
+                continue;
+            }
+            matches.push((d2, obj_idx, mesh_idx));
+        }
+        let total_matches = matches.len();
+        matches.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, obj_idx, mesh_idx) in matches.into_iter().take(MAP_PROP_BUDGET) {
+            let obj = &self.map_objects[obj_idx];
+            let mesh = &decoded[mesh_idx];
             let edit = self.map_edits.get(&obj_idx);
             let pos = edit.map(|e| e.pos).unwrap_or(obj.position);
             let rot = edit
@@ -1254,7 +1440,7 @@ impl App {
         }
         self.map_room_cam = None;
         format!(
-            "props {placed} placed, {tris} tris ({textured} textured), {uvs} with uvs, {} records",
+            "props {placed}/{total_matches} nearby placed (budget {MAP_PROP_BUDGET}), {tris} tris ({textured} textured), {uvs} with uvs, {} records",
             decoded.len()
         )
     }
@@ -1305,6 +1491,9 @@ impl App {
     /// Screen-space pick using the same enabled classes and dense-world marker
     /// cap as drawing.
     fn nearest_map_marker(&self, rect: egui::Rect, at: egui::Pos2) -> Option<usize> {
+        if !self.map_show_markers {
+            return None;
+        }
         let max_dots = if self.map_objects.len() > 20_000 {
             5000
         } else {
@@ -1339,38 +1528,54 @@ impl App {
         // straight down; the orbit camera sits above the target).
         self.cam_pitch = 1.3;
         // Prefer the loaded room meshes; fall back to object positions.
-        if !self.map_rooms.is_empty() || !self.map_props.is_empty() {
-            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-            for r in &self.map_rooms {
-                for k in 0..3 {
-                    lo[k] = lo[k].min(r.center[k] - r.radius);
-                    hi[k] = hi[k].max(r.center[k] + r.radius);
-                }
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        let mut any = false;
+        for r in &self.map_rooms {
+            if r.tris.is_empty() {
+                continue;
             }
-            for p in &self.map_props {
+            if let Some((rlo, rhi)) = finite_sphere_bounds(r.center, r.radius) {
                 for k in 0..3 {
-                    lo[k] = lo[k].min(p.center[k] - p.radius);
-                    hi[k] = hi[k].max(p.center[k] + p.radius);
+                    lo[k] = lo[k].min(rlo[k]);
+                    hi[k] = hi[k].max(rhi[k]);
                 }
+                any = true;
             }
+        }
+        for p in &self.map_props {
+            if let Some((rlo, rhi)) = finite_sphere_bounds(p.center, p.radius) {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(rlo[k]);
+                    hi[k] = hi[k].max(rhi[k]);
+                }
+                any = true;
+            }
+        }
+        if any {
             self.cam_target = [0, 1, 2].map(|k| (lo[k] + hi[k]) * 0.5);
             let span = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f32, f32::max);
             self.cam_dist = span.max(2000.0) * 1.2;
             return;
         }
-        if self.map_objects.is_empty() {
-            return;
-        }
-        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        lo = [f32::MAX; 3];
+        hi = [f32::MIN; 3];
+        any = false;
         for i in 0..self.map_objects.len() {
             if !self.class_enabled(&self.map_objects[i].class) {
                 continue;
             }
             let p = self.object_position(i);
+            if !p.iter().all(|v| v.is_finite()) {
+                continue;
+            }
             for k in 0..3 {
                 lo[k] = lo[k].min(p[k]);
                 hi[k] = hi[k].max(p[k]);
             }
+            any = true;
+        }
+        if !any {
+            return;
         }
         self.cam_target = [0, 1, 2].map(|k| (lo[k] + hi[k]) * 0.5);
         let span = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f32, f32::max);
@@ -1439,6 +1644,7 @@ impl App {
             let msg = self.queue_world_rooms();
             self.log(format!("map: {msg}"));
         }
+        self.maybe_stream_nearby_rooms();
         // append room results from the background loader pool
         self.drain_room_results(false);
         self.drain_material_db();
@@ -1463,8 +1669,8 @@ impl App {
                 self.log(format!("map: {msg}"));
             }
             if ui
-                .button("Load world rooms")
-                .on_hover_text("load every region's room mesh for this world")
+                .button("Load nearby rooms")
+                .on_hover_text("load the nearest room meshes; follows the view as it travels")
                 .clicked()
             {
                 let msg = self.queue_world_rooms();
@@ -1482,6 +1688,7 @@ impl App {
                 self.clear_rooms();
             }
             ui.checkbox(&mut self.map_show_meshes, "show meshes");
+            ui.checkbox(&mut self.map_show_markers, "markers");
             if ui.button("Texture...").clicked() {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("DDS", &["dds"])
@@ -1786,43 +1993,50 @@ impl App {
                         || response.dragged_by(egui::PointerButton::Middle)
                     {
                         let k = self.cam_dist * 0.0016;
-                        let (sy, cy) = self.cam_yaw.sin_cos();
-                        let (sp, cp) = self.cam_pitch.sin_cos();
-                        let dir = [cp * cy, cp * sy, sp];
-                        let mut right = [-dir[1], dir[0], 0.0];
-                        let rl = (right[0] * right[0] + right[1] * right[1]).sqrt().max(1e-6);
-                        right = [right[0] / rl, right[1] / rl, 0.0];
-                        let up = [
-                            right[1] * dir[2] - right[2] * dir[1],
-                            right[2] * dir[0] - right[0] * dir[2],
-                            right[0] * dir[1] - right[1] * dir[0],
-                        ];
-                        for kk in 0..3 {
-                            self.cam_target[kk] -= right[kk] * drag.x * k;
-                            self.cam_target[kk] += up[kk] * drag.y * k;
+                        if let Some((_, right, up)) = self.map_camera().axes() {
+                            for kk in 0..3 {
+                                self.cam_target[kk] -= right[kk] * drag.x * k;
+                                self.cam_target[kk] += up[kk] * drag.y * k;
+                            }
+                            cam_input = true;
                         }
-                        cam_input = true;
                     }
-                    // Keyboard fly: W/S forward-back, A/D strafe, Q/E down-up,
-                    // shift for 8x speed. Movement is horizontal except Q/E.
-                    let (sy, cy) = self.cam_yaw.sin_cos();
-                    let (fwd, right) = ([cy, sy, 0.0], [-sy, cy, 0.0]);
+                    // Keyboard glide: W/S forward-back, A/D strafe, Q/E down-up.
+                    // Speed scales with orbit radius; Shift boosts 4x.
+                    let keyboard_active = allow_camera
+                        && response.hovered()
+                        && !ui.ctx().egui_wants_keyboard_input()
+                        && self.map_drag.is_none();
                     let (mut mx, mut my, mut mz) = (0.0f32, 0.0f32, 0.0f32);
-                    ui.ctx().input(|i| {
-                        let f = (i.key_down(egui::Key::W) || i.key_down(egui::Key::ArrowUp)) as i32
-                            - (i.key_down(egui::Key::S) || i.key_down(egui::Key::ArrowDown)) as i32;
-                        let r = (i.key_down(egui::Key::D) || i.key_down(egui::Key::ArrowRight)) as i32
-                            - (i.key_down(egui::Key::A) || i.key_down(egui::Key::ArrowLeft)) as i32;
-                        let u = i.key_down(egui::Key::E) as i32 - i.key_down(egui::Key::Q) as i32;
-                        if f != 0 || r != 0 || u != 0 {
-                            let fast = i.modifiers.shift;
-                            let speed = if fast { 8000.0 } else { 1000.0 } * i.stable_dt.min(0.1);
-                            mx = (fwd[0] * f as f32 + right[0] * r as f32) * speed;
-                            my = (fwd[1] * f as f32 + right[1] * r as f32) * speed;
-                            mz = u as f32 * speed;
-                        }
-                    });
-                    if mx != 0.0 || my != 0.0 || mz != 0.0 {
+                    let mut keys_down = false;
+                    if keyboard_active {
+                        let (fwd, right) = mapdrag::horizontal_basis(self.cam_yaw);
+                        let speed = (self.cam_dist * 0.65).clamp(500.0, 200_000.0);
+                        ui.ctx().input(|i| {
+                            let f = (i.key_down(egui::Key::W)
+                                || i.key_down(egui::Key::ArrowUp)) as i32
+                                - (i.key_down(egui::Key::S)
+                                    || i.key_down(egui::Key::ArrowDown))
+                                    as i32;
+                            let r = (i.key_down(egui::Key::D)
+                                || i.key_down(egui::Key::ArrowRight)) as i32
+                                - (i.key_down(egui::Key::A)
+                                    || i.key_down(egui::Key::ArrowLeft))
+                                    as i32;
+                            let u =
+                                i.key_down(egui::Key::E) as i32 - i.key_down(egui::Key::Q) as i32;
+                            if f != 0 || r != 0 || u != 0 {
+                                keys_down = true;
+                                let boost = if i.modifiers.shift { 4.0 } else { 1.0 };
+                                let speed = speed * boost * i.stable_dt.min(0.1);
+                                mx = (fwd[0] * f as f32 + right[0] * r as f32) * speed;
+                                my = (fwd[1] * f as f32 + right[1] * r as f32) * speed;
+                                mz = u as f32 * speed;
+                            }
+                        });
+                    }
+                    if keys_down {
+                        ui.ctx().request_repaint();
                         for k in 0..3 {
                             self.cam_target[k] += [mx, my, mz][k];
                         }
@@ -1868,7 +2082,13 @@ impl App {
                     } else {
                         class_color(&o.class)
                     };
-                    let r = if selected { 6.0 } else { 3.0 };
+                    let overlays_mesh = self.map_show_meshes
+                        && (!self.map_rooms.is_empty() || !self.map_props.is_empty());
+                    let (r, color) = if selected || edited || !overlays_mesh {
+                        (if selected { 6.0 } else { 3.0 }, color)
+                    } else {
+                        (1.6, egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 80))
+                    };
                     painter.circle_filled(sp, r, color);
                     drawn += 1;
                     if drawn >= max_dots {
@@ -1902,7 +2122,8 @@ impl App {
                     rect.left_top() + egui::vec2(8.0, 6.0),
                     egui::Align2::LEFT_TOP,
                     format!(
-                        "{drawn} drawn | LMB orbit | drag a marker to move | RMB/MMB pan | scroll zoom | WASD move | Q/E down/up | Shift fast\n\
+                        "{drawn} drawn | LMB orbit | RMB/MMB pan | wheel zoom | drag a marker to move\n\
+                         WASD glide over the view | Q/E down/up | Shift boost\n\
                          eye ({:.0}, {:.0}, {:.0})  ->  target ({:.0}, {:.0}, {:.0})   yaw {:.2} pitch {:.2} dist {:.0}",
                         eye[0], eye[1], eye[2],
                         self.cam_target[0], self.cam_target[1], self.cam_target[2],
@@ -1915,8 +2136,7 @@ impl App {
                 // On-screen camera controls for mouse-only navigation.
                 ui.horizontal(|ui| {
                     ui.label("camera:");
-                    let (sy, cy) = self.cam_yaw.sin_cos();
-                    let (fwd, right) = ([cy, sy, 0.0f32], [-sy, cy, 0.0f32]);
+                    let (fwd, right) = mapdrag::horizontal_basis(self.cam_yaw);
                     let step = (self.cam_dist * 0.25).max(200.0);
                     let mut mv = [0.0f32; 3];
                     if ui.button("Left").clicked() {
@@ -2224,6 +2444,66 @@ mod tests {
         by_name.clear();
         layer.apply_textures(&by_name);
         assert_eq!(layer.tri_tex, vec![u32::MAX]);
+    }
+
+    fn test_room(positions: Vec<[f32; 3]>, indices: Vec<u16>) -> roommesh::RoomMesh {
+        roommesh::RoomMesh {
+            origin: [100.0, 200.0, 300.0],
+            scale: 10.0,
+            batches: vec![roommesh::Batch {
+                name: "glomm_test".into(),
+                positions,
+                indices,
+                uvs: Vec::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn room_layer_skips_bad_vertices_and_keeps_finite_bounds() {
+        let room = test_room(
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [f32::NAN, 0.0, 0.0],
+                [1.0e38, 0.0, 0.0],
+            ],
+            vec![0, 1, 2, 0, 1, 3, 2, 3, 4],
+        );
+        let layer = RoomLayer::new(&room);
+        assert_eq!(layer.tris.len(), 1);
+        assert_eq!(layer.batch_ranges, vec![(0, 1)]);
+        assert_eq!(layer.tri_colors.len(), 1);
+        assert_eq!(layer.tri_tex.len(), 1);
+        assert!(layer.center.iter().all(|v| v.is_finite()));
+        assert!(layer.radius.is_finite() && layer.radius > 0.0);
+        assert!(finite_sphere_bounds(layer.center, layer.radius).is_some());
+        assert!(finite_sphere_bounds([f32::NAN, 0.0, 0.0], 1.0).is_none());
+        assert!(finite_sphere_bounds([0.0; 3], f32::INFINITY).is_none());
+
+        let bad = test_room(
+            vec![[f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![0, 1, 2],
+        );
+        let empty = RoomLayer::new(&bad);
+        assert!(empty.tris.is_empty());
+        assert!(empty.center.iter().all(|v| v.is_finite()));
+        assert_eq!(empty.radius, 0.0);
+    }
+
+    #[test]
+    fn room_texture_lookup_uses_normalized_material_key() {
+        let room = test_room(
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![0, 1, 2],
+        );
+        let mut layer = RoomLayer::new(&room);
+        layer.batch_mats = vec![Some("Z2_MetalStrip_DLC".into())];
+        let mut by_name = HashMap::new();
+        by_name.insert(roommat::material_key("Z2_MetalStrip_DLC"), 42);
+        layer.apply_textures(&by_name);
+        assert_eq!(layer.tri_tex, vec![42]);
     }
 
     #[test]

@@ -16,6 +16,9 @@ use crate::Result;
 /// A triangle with optional per-corner UVs.
 type TriWithUv = ([[f32; 3]; 3], Option<[[f32; 2]; 3]>);
 
+const MAX_LOCAL_COORD: f32 = 1.0e7 + 16.0;
+const MAX_WORLD_COORD: f32 = 1.0e9;
+
 #[derive(Debug, Clone)]
 pub struct Batch {
     pub name: String,
@@ -63,11 +66,24 @@ impl RoomMesh {
                 if a >= b.positions.len() || b2 >= b.positions.len() || c >= b.positions.len() {
                     continue;
                 }
+                let local = [b.positions[a], b.positions[b2], b.positions[c]];
+                if !local.iter().all(|p| {
+                    p.iter()
+                        .all(|v| v.is_finite() && v.abs() <= MAX_LOCAL_COORD)
+                }) {
+                    continue;
+                }
                 let p = [
-                    self.world_position(b.positions[a]),
-                    self.world_position(b.positions[b2]),
-                    self.world_position(b.positions[c]),
+                    self.world_position(local[0]),
+                    self.world_position(local[1]),
+                    self.world_position(local[2]),
                 ];
+                if !p.iter().all(|p| {
+                    p.iter()
+                        .all(|v| v.is_finite() && v.abs() <= MAX_WORLD_COORD)
+                }) {
+                    continue;
+                }
                 let uv = if b.uvs.len() >= b.positions.len() {
                     Some([b.uvs[a], b.uvs[b2], b.uvs[c]])
                 } else {
@@ -207,6 +223,36 @@ fn bbox_contains(bbox: &[f32; 6], p: [f32; 3], pad: f32) -> bool {
         && p[1] <= hi[1]
         && p[2] >= lo[2]
         && p[2] <= hi[2]
+}
+
+fn valid_batch_vertex(bbox: &[f32; 6], p: [f32; 3]) -> bool {
+    p.iter().all(|v| v.is_finite()) && bbox_contains(bbox, p, 3.0)
+}
+
+/// Drop triangles touching invalid vertices. Reject the whole batch when more
+/// than 10% of its vertices are non-finite or outside the record bbox.
+fn filter_valid_indices(
+    bbox: &[f32; 6],
+    positions: &[[f32; 3]],
+    indices: &[u16],
+) -> Option<Vec<u16>> {
+    let valid: Vec<bool> = positions
+        .iter()
+        .map(|p| valid_batch_vertex(bbox, *p))
+        .collect();
+    let bad = valid.iter().filter(|ok| !**ok).count();
+    if bad * 10 > valid.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(indices.len());
+    for t in indices.as_chunks::<3>().0 {
+        let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+        if a < valid.len() && b < valid.len() && c < valid.len() && valid[a] && valid[b] && valid[c]
+        {
+            out.extend_from_slice(t);
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// First 8-byte-aligned run of `vc` float `(u, v)` pairs inside `[start, end)`.
@@ -523,6 +569,7 @@ fn extract_batch(dec: &[u8], rec: &Record, end: usize) -> Option<Batch> {
         }
         positions.push(p);
     }
+    let indices = filter_valid_indices(&rec.bbox, &positions, &indices)?;
     let uvs = find_uvs(dec, rec, ib, ic, pos_at + rec.vc * 12, end, &indices).unwrap_or_default();
     Some(Batch {
         name: rec.name(dec).to_string(),
@@ -607,5 +654,33 @@ mod tests {
     fn room_transform_matches_record_offsets() {
         // The synthetic payload has no BOD table; parse_room must fail cleanly.
         assert!(parse_room(&[0u8; 64]).is_err());
+    }
+
+    #[test]
+    fn filters_nonfinite_and_huge_vertices() {
+        let bbox = [0.0, 0.0, 0.0, 10.0, 10.0, 10.0];
+        let mut positions = vec![[1.0, 1.0, 1.0]; 20];
+        positions[18] = [f32::NAN, 1.0, 1.0];
+        positions[19] = [1.0e38, 1.0, 1.0];
+        let indices = vec![0, 1, 2, 0, 1, 18, 2, 3, 19];
+        assert_eq!(
+            filter_valid_indices(&bbox, &positions, &indices),
+            Some(vec![0, 1, 2])
+        );
+    }
+
+    #[test]
+    fn rejects_batches_with_too_many_bad_vertices() {
+        let bbox = [0.0, 0.0, 0.0, 10.0, 10.0, 10.0];
+        let positions = vec![
+            [1.0, 1.0, 1.0],
+            [2.0, 1.0, 1.0],
+            [1.0, 2.0, 1.0],
+            [f32::INFINITY, 1.0, 1.0],
+        ];
+        assert!(filter_valid_indices(&bbox, &positions, &[0, 1, 2]).is_none());
+        let mut all_bad = vec![[0.0; 3]; 9];
+        all_bad[0] = [20.0, 0.0, 0.0];
+        assert!(filter_valid_indices(&bbox, &all_bad, &[0, 1, 2]).is_none());
     }
 }

@@ -685,9 +685,7 @@ impl App {
                     self.log(format!("map: {msg}"));
                     let loaded = self.flush_room_queue();
                     self.log(format!("map: {loaded}"));
-                    let props = self.load_props();
-                    self.log(format!("map: {props}"));
-                    format!("{loaded}; {props}")
+                    format!("{loaded}; props {}", self.map_props.len())
                 }
             }
             "meshclear" => {

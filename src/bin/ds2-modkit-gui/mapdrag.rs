@@ -37,7 +37,8 @@ pub(crate) struct MapCamera {
 }
 
 impl MapCamera {
-    fn axes(self) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+    /// `(target -> camera, screen right, screen up)`.
+    pub(crate) fn axes(self) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
         if !self.yaw.is_finite()
             || !self.pitch.is_finite()
             || !self.dist.is_finite()
@@ -56,9 +57,9 @@ impl MapCamera {
         }
         right = [right[0] / rl, right[1] / rl, 0.0];
         let up = [
-            right[1] * dir[2] - right[2] * dir[1],
-            right[2] * dir[0] - right[0] * dir[2],
-            right[0] * dir[1] - right[1] * dir[0],
+            dir[1] * right[2] - dir[2] * right[1],
+            dir[2] * right[0] - dir[0] * right[2],
+            dir[0] * right[1] - dir[1] * right[0],
         ];
         Some((dir, right, up))
     }
@@ -145,6 +146,13 @@ impl MapCamera {
     }
 }
 
+/// Horizontal screen-forward (toward what the camera looks at) and screen-right
+/// for an orbit camera with only a yaw applied.
+pub(crate) fn horizontal_basis(yaw: f32) -> ([f32; 3], [f32; 3]) {
+    let (sy, cy) = yaw.sin_cos();
+    ([-cy, -sy, 0.0], [-sy, cy, 0.0])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +178,41 @@ mod tests {
         for (got, want) in hit.iter().zip(cam.target) {
             assert!((got - want).abs() < 1e-2, "{got} vs {want}");
         }
+    }
+
+    #[test]
+    fn world_above_target_projects_above_screen_centre() {
+        let cam = camera();
+        let (_, _, up) = cam.axes().unwrap();
+        assert!(
+            up[2] > 0.0,
+            "world up must have positive screen-up component"
+        );
+        let above = [cam.target[0], cam.target[1], cam.target[2] + 500.0];
+        let (screen, depth) = cam.project(above, CENTER, HEIGHT).unwrap();
+        assert!(depth > 0.0);
+        assert!(
+            screen[1] < CENTER[1],
+            "point above the target must project above screen centre: {screen:?}"
+        );
+    }
+
+    #[test]
+    fn horizontal_basis_faces_scene_and_keeps_screen_right() {
+        let cam = camera();
+        let (dir, right, _) = cam.axes().unwrap();
+        let (forward, flat_right) = horizontal_basis(cam.yaw);
+        let planar = [dir[0], dir[1]];
+        let len = (planar[0] * planar[0] + planar[1] * planar[1]).sqrt();
+        assert!((forward[0] + planar[0] / len).abs() < 1e-5);
+        assert!((forward[1] + planar[1] / len).abs() < 1e-5);
+        assert_eq!(forward[2], 0.0);
+        for k in 0..2 {
+            assert!((flat_right[k] - right[k]).abs() < 1e-5);
+        }
+        assert!((forward[0] * flat_right[0] + forward[1] * flat_right[1]).abs() < 1e-6);
+        assert_eq!(horizontal_basis(0.0).0, [-1.0, 0.0, 0.0]);
+        assert_eq!(horizontal_basis(0.0).1, [0.0, 1.0, 0.0]);
     }
 
     #[test]

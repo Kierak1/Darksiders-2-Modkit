@@ -87,6 +87,22 @@ to move that object on its horizontal plane; dragging empty space still orbits
 the camera. The prop preview follows pending moves, and **Save worlds.bin**
 writes atomically, then reloads the saved positions.
 
+**Moving around the map:** hover the viewport and use `WASD` to glide forward,
+back, left or right; `Q`/`E` move down/up and `Shift` boosts speed. Speed scales
+with zoom so crossing the whole world takes seconds, not minutes. `W` and the
+on-screen `Fwd` button now move toward the scene. Left-drag orbits, right/middle
+drag pans, and the wheel zooms. Keyboard input is ignored while typing in a
+field. The camera is upright (zero is the ground, not the ceiling).
+
+**Large worlds:** **Load nearby rooms** keeps a bounded window of the 24 rooms
+and 256 props nearest the camera. Flying far enough automatically replaces that
+window with the next nearby set, so `world` (167 room assets, 11.7M triangles)
+stays responsive without loading everything into RAM. Bad vertices from
+malformed outdoor room batches are discarded before they can corrupt the camera.
+Map textures use 512px previews, and the renderer uses perspective-correct UVs,
+bilinear filtering, alpha cutout and directional lighting. Use the `markers`
+checkbox to hide the remaining object dots while inspecting scenery.
+
 The **Textures tab** is a native texture workflow: pick an asset, **Scan
 textures**, choose a DDS slot, preview it (DXT1/2/3/4/5, BC4/BC5 and raw
 layouts; colour, opaque and alpha views), **Export DDS**, or **Import

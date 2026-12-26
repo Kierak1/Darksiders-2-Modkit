@@ -11,7 +11,8 @@
 //!
 //! `TextureLoader::load_many` resolves a batch of texture names, carves and
 //! decompresses each contributing asset once and decodes the DDS via
-//! [`crate::pack::dds::decode`].
+//! [`crate::pack::dds::decode`]. `load_many_preview` shares that batching and
+//! caches capped RGBA previews decoded via [`crate::pack::dds::preview`].
 
 use crate::hash::crc64;
 use crate::pack::dds;
@@ -160,10 +161,42 @@ pub struct TexImage {
 #[derive(Default)]
 pub struct TextureLoader {
     index: Option<TextureIndex>,
-    cache: HashMap<String, Option<Arc<TexImage>>>,
+    /// `(texture name, preview max side)`: `None` is the full-resolution decode;
+    /// `Some(max_side)` is the downscaled map preview.
+    cache: HashMap<(String, Option<usize>), Option<Arc<TexImage>>>,
+}
+
+fn tex_from_preview(image: &dds::PreviewImage) -> crate::Result<TexImage> {
+    let rgba = image.rgba(dds::PreviewMode::Color)?;
+    let px = rgba.chunks(4).map(|p| [p[0], p[1], p[2], p[3]]).collect();
+    Ok(TexImage {
+        w: image.width,
+        h: image.height,
+        px,
+    })
+}
+
+fn decode_tex(dds_bytes: &[u8], preview_max_side: Option<usize>) -> crate::Result<TexImage> {
+    match preview_max_side {
+        None => {
+            let (w, h, px) = dds::decode(dds_bytes)?;
+            Ok(TexImage { w, h, px })
+        }
+        Some(max_side) => {
+            let image = dds::preview(dds_bytes, max_side)?;
+            tex_from_preview(&image)
+        }
+    }
 }
 
 impl TextureLoader {
+    /// Drop every cached decode and the resolved-name index. Callers must also
+    /// drop their own `Arc<TexImage>` clones before the memory can be freed.
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+        self.index = None;
+    }
+
     /// Resolve and decode every requested texture name; unresolved names are
     /// absent from the result. Carves each contributing asset once.
     pub fn load_many(
@@ -172,19 +205,42 @@ impl TextureLoader {
         m: &Manifest,
         names: &[String],
     ) -> HashMap<String, Arc<TexImage>> {
+        self.load_many_cached(media, m, names, None)
+    }
+
+    /// Like [`Self::load_many`], but decodes DDS files downscaled to at most
+    /// (approximately) `max_side` with [`dds::preview`] before caching them.
+    /// Preview and full-resolution entries occupy separate cache keys.
+    pub fn load_many_preview(
+        &mut self,
+        media: &Path,
+        m: &Manifest,
+        names: &[String],
+        max_side: usize,
+    ) -> HashMap<String, Arc<TexImage>> {
+        self.load_many_cached(media, m, names, Some(max_side))
+    }
+
+    fn load_many_cached(
+        &mut self,
+        media: &Path,
+        m: &Manifest,
+        names: &[String],
+        preview_max_side: Option<usize>,
+    ) -> HashMap<String, Arc<TexImage>> {
         if self.index.is_none() {
             self.index = Some(TextureIndex::build(media, m));
         }
         let index = self.index.as_ref().unwrap();
         let mut by_file: HashMap<usize, Vec<(String, u16)>> = HashMap::new();
         for name in names {
-            if self.cache.contains_key(name) {
+            if self.cache.contains_key(&(name.clone(), preview_max_side)) {
                 continue;
             }
             if let Some((fi, slot)) = index.find(name) {
                 by_file.entry(fi).or_default().push((name.clone(), slot));
             } else {
-                self.cache.insert(name.clone(), None);
+                self.cache.insert((name.clone(), preview_max_side), None);
             }
         }
         for (fi, wanted) in by_file {
@@ -202,9 +258,9 @@ impl TextureLoader {
                         let tex = offsets.get(slot as usize).and_then(|off| {
                             let size = dds::dds_size_at(&payload, *off) as usize;
                             let end = (*off + size).min(payload.len());
-                            dds::decode(&payload[*off..end])
+                            decode_tex(&payload[*off..end], preview_max_side)
                                 .ok()
-                                .map(|(w, h, px)| Arc::new(TexImage { w, h, px }))
+                                .map(Arc::new)
                         });
                         loaded.push((name, tex));
                     }
@@ -212,12 +268,12 @@ impl TextureLoader {
                 None => loaded.extend(wanted.into_iter().map(|(n, _)| (n, None))),
             }
             for (name, tex) in loaded {
-                self.cache.insert(name, tex);
+                self.cache.insert((name, preview_max_side), tex);
             }
         }
         let mut out = HashMap::new();
         for name in names {
-            if let Some(Some(tex)) = self.cache.get(name) {
+            if let Some(Some(tex)) = self.cache.get(&(name.clone(), preview_max_side)) {
                 out.insert(name.clone(), tex.clone());
             }
         }
@@ -305,5 +361,46 @@ mod tests {
         assert_eq!(dir.texture_count(), 2);
         assert_eq!(dir.texture_slot("My_Texture_1"), Some(0));
         assert_eq!(dir.texture_slot("My_Texture_2"), None);
+    }
+
+    #[test]
+    fn preview_image_converts_to_rgba_teximage() {
+        let image = dds::PreviewImage {
+            width: 2,
+            height: 1,
+            rgb: vec![10, 20, 30, 40, 50, 60],
+            alpha: Some(vec![128, 255]),
+            level: 1,
+            step: 2,
+            format: "DXT5".into(),
+        };
+        let tex = tex_from_preview(&image).unwrap();
+        assert_eq!((tex.w, tex.h), (2, 1));
+        assert_eq!(tex.px, vec![[10, 20, 30, 128], [40, 50, 60, 255]]);
+
+        let opaque = dds::PreviewImage {
+            alpha: None,
+            ..image.clone()
+        };
+        assert_eq!(
+            tex_from_preview(&opaque).unwrap().px,
+            vec![[10, 20, 30, 255], [40, 50, 60, 255]]
+        );
+        let malformed = dds::PreviewImage {
+            rgb: vec![1, 2, 3],
+            ..image
+        };
+        assert!(tex_from_preview(&malformed).is_err());
+    }
+
+    #[test]
+    fn clear_cache_drops_full_and_preview_entries() {
+        let mut loader = TextureLoader::default();
+        loader.cache.insert(("texture".into(), None), None);
+        loader.cache.insert(("texture".into(), Some(512)), None);
+        assert_eq!(loader.cache.len(), 2);
+        loader.clear_cache();
+        assert!(loader.cache.is_empty());
+        assert!(loader.index.is_none());
     }
 }
