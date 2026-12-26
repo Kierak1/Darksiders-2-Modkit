@@ -27,7 +27,7 @@ pub(crate) type TriWithUv = ([[f32; 3]; 3], Option<[[f32; 2]; 3]>);
 
 const MAX_MAP_COORD: f32 = 1.0e9;
 const MAX_ROOM_LOCAL_COORD: f32 = 1.0e7 + 16.0;
-const MAP_ROOM_BUDGET: usize = 24;
+const MAP_ROOM_BUDGET: usize = 48;
 const MAP_PROP_BUDGET: usize = 1024;
 
 fn finite_sphere_bounds(center: [f32; 3], radius: f32) -> Option<([f32; 3], [f32; 3])> {

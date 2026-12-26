@@ -102,7 +102,7 @@ drag to look, `WASD` moves along the pitched view, `Q/E` moves down/up, and
 position; `flypos x y z [yaw pitch]` sets it, while `walkpos x y z` teleports
 the walker. Clicking the active first-person button again returns to orbit mode.
 
-**Large worlds:** **Load nearby rooms** keeps a bounded window of the 24 rooms
+**Large worlds:** **Load nearby rooms** keeps a bounded window of the 48 rooms
 and 1,024 `.2`/legacy prop placements nearest the camera. Flying far enough automatically replaces that
 window with the next nearby set, so `world` (167 room assets, 11.7M triangles)
 stays responsive without loading everything into RAM. Bad vertices from
