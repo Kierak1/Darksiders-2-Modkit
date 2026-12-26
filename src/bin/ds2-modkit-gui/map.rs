@@ -28,7 +28,7 @@ pub(crate) type TriWithUv = ([[f32; 3]; 3], Option<[[f32; 2]; 3]>);
 const MAX_MAP_COORD: f32 = 1.0e9;
 const MAX_ROOM_LOCAL_COORD: f32 = 1.0e7 + 16.0;
 const MAP_ROOM_BUDGET: usize = 48;
-const MAP_PROP_BUDGET: usize = 1024;
+const MAP_PROP_BUDGET: usize = 4096;
 
 fn finite_sphere_bounds(center: [f32; 3], radius: f32) -> Option<([f32; 3], [f32; 3])> {
     if !radius.is_finite() || radius < 0.0 || !center.iter().all(|v| v.is_finite()) {
@@ -1341,8 +1341,20 @@ impl App {
             }
             let fbase = f.name.to_lowercase();
             let wanted = [
-                "flora", "flower", "tree", "grass", "fern", "bush", "moss", "leaf", "wood", "rock",
-                "prop", "statue", "town",
+                "flora",
+                "flower",
+                "tree",
+                "grass",
+                "fern",
+                "bush",
+                "moss",
+                "leaf",
+                "wood",
+                "rock",
+                "prop",
+                "statue",
+                "town",
+                "modularset",
             ]
             .iter()
             .any(|k| fbase.contains(k));
@@ -1362,10 +1374,8 @@ impl App {
                 Ok((_, payload)) => {
                     let n = decoded.len();
                     decoded.extend(propmesh::parse_props(&payload));
-                    if a.to_lowercase().contains("town") {
-                        if let Ok(group) = decode_group_models(&self.media, &m, a) {
-                            decoded.extend(group);
-                        }
+                    if let Ok(group) = decode_group_models(&self.media, &m, a) {
+                        decoded.extend(group);
                     }
                     self.log(format!("map:   {a}: {} records", decoded.len() - n));
                     for (n, d) in propmesh::material_defs(&payload) {
@@ -1391,18 +1401,7 @@ impl App {
                 continue;
             }
             let lower = self.map_objects[obj_idx].name.to_lowercase();
-            let mesh_idx = mesh_names.iter().position(|rec| {
-                rec.starts_with(&lower) || {
-                    let mut base = lower.as_str();
-                    while let Some(pos) = base.rfind('_') {
-                        base = &base[..pos];
-                        if base.len() >= 5 && rec.starts_with(base) {
-                            return true;
-                        }
-                    }
-                    false
-                }
-            });
+            let mesh_idx = match_mesh_index(&lower, &mesh_names);
             let Some(mesh_idx) = mesh_idx else {
                 continue;
             };
@@ -1447,11 +1446,83 @@ impl App {
                 self.map_props.push(layer);
             }
         }
+        self.push_tristone_ground();
         self.map_room_cam = None;
         format!(
             "props {placed}/{total_matches} nearby placed (budget {MAP_PROP_BUDGET}), {tris} tris ({textured} textured), {uvs} with uvs, {} records",
             decoded.len()
         )
+    }
+
+    /// shortcut: terrain heightfields are not decoded, so fill the Tri-Stone
+    /// plaza void with a low stone slab beneath its real stairs and platforms.
+    fn push_tristone_ground(&mut self) {
+        let not_world = self
+            .map_world
+            .and_then(|i| self.map_world_names.get(i))
+            .is_none_or(|n| !n.eq_ignore_ascii_case("world"));
+        let [x, y, z] = self.cam_target;
+        if not_world
+            || !(x > -500.0
+                && x < 7000.0
+                && y > -21000.0
+                && y < -14000.0
+                && z > 13500.0
+                && z < 17000.0)
+        {
+            return;
+        }
+        let (x0, x1, y0, y1, z0) = (-800.0f32, 7200.0, -20700.0, -14200.0, 14100.0);
+        let key = self
+            .map_tex_by_name
+            .keys()
+            .find(|k| *k == "z1_makerbrick")
+            .or_else(|| self.map_tex_by_name.keys().find(|k| k.contains("wall")))
+            .cloned();
+        let tex_id = key
+            .as_ref()
+            .and_then(|k| self.map_tex_by_name.get(k))
+            .copied()
+            .unwrap_or(u32::MAX);
+        let textured = key.is_some();
+        let (nx, ny) = (40usize, 32usize);
+        let mut positions = Vec::with_capacity((nx + 1) * (ny + 1));
+        let mut uvs = Vec::with_capacity((nx + 1) * (ny + 1));
+        for iy in 0..=ny {
+            for ix in 0..=nx {
+                let px = x0 + (x1 - x0) * ix as f32 / nx as f32;
+                let py = y0 + (y1 - y0) * iy as f32 / ny as f32;
+                positions.push([px, py, z0]);
+                uvs.push([(px - x0) / 512.0, (py - y0) / 512.0]);
+            }
+        }
+        let mut indices = Vec::with_capacity(nx * ny * 6);
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let a = (iy * (nx + 1) + ix) as u16;
+                let b = a + 1;
+                let c = a + (nx + 1) as u16;
+                let d = c + 1;
+                indices.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+        let mesh = propmesh::PropMesh {
+            name: "tristone-ground".into(),
+            material: key.clone().unwrap_or_default(),
+            positions,
+            indices,
+            uvs: if textured { uvs } else { Vec::new() },
+            color: [118, 112, 99],
+        };
+        let layer = PropLayer::new(
+            usize::MAX,
+            &mesh,
+            [0.0; 3],
+            [0.0; 3],
+            key.unwrap_or_default(),
+            tex_id,
+        );
+        self.map_props.push(layer);
     }
 
     /// Decode a DDS file and use it as a full-mesh texture override.
@@ -1611,12 +1682,11 @@ impl App {
         }
         self.map_walk = false;
         self.map_walk_fly = false;
-        // User-selected Tri-Stone title-view pose, copied from the running
-        // first-person fly camera readout.
-        self.cam_target = [3192.9746, -16667.395, 15086.772];
-        self.cam_yaw = -11.06;
-        self.cam_pitch = 0.36;
-        self.cam_dist = 100.0;
+        // Face the forge statue from the stair approach, like the title view.
+        self.cam_target = [3200.0, -19904.0, 14650.0];
+        self.cam_yaw = std::f32::consts::FRAC_PI_2;
+        self.cam_pitch = 0.02;
+        self.cam_dist = 4200.0;
         self.map_show_meshes = true;
         self.map_show_markers = false;
         self.map_auto_fit = false;
@@ -2015,7 +2085,7 @@ impl App {
                 let painter = ui.painter_at(rect);
                 // Daylight backdrop for scenery; the raster image is transparent
                 // where no triangle covers it, so this is the sky/fog colour.
-                painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(35, 55, 65));
+                painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(28, 39, 48));
                 // This frame's raw wheel delta (egui's smoothed delta decays
                 // over several frames and would multiply the zoom step).
                 let wheel = ui.ctx().input(|i| {
@@ -2579,6 +2649,21 @@ fn triangle_height(p: [[f32; 3]; 3], x: f32, y: f32) -> Option<f32> {
     (a >= -0.001 && b >= -0.001 && c >= -0.001).then(|| a * p[0][2] + b * p[1][2] + c * p[2][2])
 }
 
+/// Match a placed object name to a decoded mesh. Try the full name and each
+/// suffix-stripped form as an exact match first, so a short shared prefix
+/// (`z1_town_...`) cannot steal the object from its real mesh.
+fn match_mesh_index(lower: &str, names: &[String]) -> Option<usize> {
+    let mut base = lower;
+    loop {
+        if let Some(i) = names.iter().position(|rec| rec == base) {
+            return Some(i);
+        }
+        let Some(pos) = base.rfind('_') else { break };
+        base = &base[..pos];
+    }
+    None
+}
+
 /// Replace worlds.bin through a sibling temp so a failed write keeps the old
 /// file intact. The one-time `.bak` stays the pre-first-write baseline.
 fn write_worlds_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -2687,6 +2772,22 @@ mod tests {
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
             color: [1, 2, 3],
         }
+    }
+
+    #[test]
+    fn mesh_match_prefers_stripped_exact_name_over_short_shared_prefix() {
+        let names = vec![
+            "z1_town_tarp_b".into(),
+            "z1_town_statueface_chunk_a".into(),
+            "z1_prop_statueface_door_a".into(),
+            "z1_prop_decoface_a".into(),
+        ];
+        assert_eq!(
+            match_mesh_index("z1_town_statueface_chunk_a_01", &names),
+            Some(1)
+        );
+        assert_eq!(match_mesh_index("z1_prop_decoface_a_37", &names), Some(3));
+        assert_eq!(match_mesh_index("z1_unknown_mesh_01", &names), None);
     }
 
     #[test]

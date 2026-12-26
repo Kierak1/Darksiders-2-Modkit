@@ -673,11 +673,11 @@ pub fn parse_room(dec: &[u8]) -> Result<RoomMesh> {
     })
 }
 
-/// Compact single-record town room (`world_z1_twn_rm02`): two u16 index
-/// lists followed by one shared array of f32 local positions.
+/// Compact single-record town room (`world_z1_twn_rm02`): three submeshes
+/// sharing one f32 position array and one stride-48 attribute block.
 fn parse_compact_batches(dec: &[u8]) -> Option<Vec<Batch>> {
     let mut at = 0usize;
-    let (data_at, ib_a_at, index_a_bytes, index_b_bytes, inner_bytes) = loop {
+    let (data_at, ib_a_at, index_a_bytes, index_b_bytes, total_index_bytes) = loop {
         let rel = dec[at..].windows(6).position(|w| w == b"glomm_")?;
         at += rel;
         if at < 3 || dec[at - 3] != 0xff || u16_at(dec, at - 2) != Some(14) {
@@ -687,34 +687,45 @@ fn parse_compact_batches(dec: &[u8]) -> Option<Vec<Batch>> {
         let data_at = at + 14;
         let index_a_bytes = u64_at(dec, data_at + 8)? as usize;
         let index_b_bytes = u64_at(dec, data_at + 16)? as usize;
-        let inner_bytes = u32_at(dec, data_at + 24)? as usize;
+        let total_index_bytes = u32_at(dec, data_at + 24)? as usize;
         let ib_a_at = data_at + 32;
         if u32_at(dec, data_at + 28) == Some(2)
             && index_a_bytes.is_multiple_of(2)
             && index_b_bytes.is_multiple_of(2)
         {
-            break (data_at, ib_a_at, index_a_bytes, index_b_bytes, inner_bytes);
+            break (
+                data_at,
+                ib_a_at,
+                index_a_bytes,
+                index_b_bytes,
+                total_index_bytes,
+            );
         }
         at += 1;
     };
     let ib_b_at = ib_a_at.checked_add(index_a_bytes)?;
-    let positions_at = ib_b_at
-        .checked_add(index_b_bytes)?
-        .checked_add(inner_bytes / 2)?;
+    let ib_c_at = ib_b_at.checked_add(index_b_bytes)?;
+    let index_c_bytes = total_index_bytes
+        .checked_sub(index_a_bytes)?
+        .checked_sub(index_b_bytes)?;
+    let positions_at = ib_a_at.checked_add(total_index_bytes)?;
     let read_indices = |start: usize, bytes: usize| -> Option<Vec<u16>> {
         let count = bytes / 2;
-        if !count.is_multiple_of(3) {
+        if !bytes.is_multiple_of(2) || !count.is_multiple_of(3) || count == 0 {
             return None;
         }
         (0..count).map(|i| u16_at(dec, start + i * 2)).collect()
     };
     let indices_a = read_indices(ib_a_at, index_a_bytes)?;
     let indices_b = read_indices(ib_b_at, index_b_bytes)?;
-    let vc = indices_a
+    let indices_c = read_indices(ib_c_at, index_c_bytes)?;
+    let all_indices: Vec<u16> = indices_a
         .iter()
         .chain(&indices_b)
-        .max()
-        .map(|&i| i as usize + 1)?;
+        .chain(&indices_c)
+        .copied()
+        .collect();
+    let vc = all_indices.iter().max().map(|&i| i as usize + 1)?;
     if positions_at + vc * 12 > dec.len() {
         return None;
     }
@@ -730,28 +741,32 @@ fn parse_compact_batches(dec: &[u8]) -> Option<Vec<Batch>> {
     {
         return None;
     }
+    let attr_at = positions_at + vc * 12;
+    let mut uvs = Vec::new();
+    for stride in [48usize, 68, 60, 32, 36, 40, 44, 52, 56, 64] {
+        if attr_at + vc * stride > dec.len() {
+            continue;
+        }
+        if let Some((_, found)) = scan_attr_uvs(dec, attr_at, vc, stride, &all_indices) {
+            uvs = found;
+            break;
+        }
+    }
     let _ = data_at;
+    let batch = |name: &str, data_offset: usize, indices: Vec<u16>| Batch {
+        name: name.into(),
+        data_offset,
+        index_offset: data_offset,
+        position_offset: positions_at,
+        vertex_stride: 12,
+        positions: positions.clone(),
+        indices,
+        uvs: uvs.clone(),
+    };
     Some(vec![
-        Batch {
-            name: "glomm_300d8603_a".into(),
-            data_offset: ib_a_at,
-            index_offset: ib_a_at,
-            position_offset: positions_at,
-            vertex_stride: 12,
-            positions: positions.clone(),
-            indices: indices_a,
-            uvs: Vec::new(),
-        },
-        Batch {
-            name: "glomm_300d8603_b".into(),
-            data_offset: ib_b_at,
-            index_offset: ib_b_at,
-            position_offset: positions_at,
-            vertex_stride: 12,
-            positions,
-            indices: indices_b,
-            uvs: Vec::new(),
-        },
+        batch("glomm_300d8603_a", ib_a_at, indices_a),
+        batch("glomm_300d8603_b", ib_b_at, indices_b),
+        batch("glomm_300d8603_c", ib_c_at, indices_c),
     ])
 }
 

@@ -103,7 +103,7 @@ position; `flypos x y z [yaw pitch]` sets it, while `walkpos x y z` teleports
 the walker. Clicking the active first-person button again returns to orbit mode.
 
 **Large worlds:** **Load nearby rooms** keeps a bounded window of the 48 rooms
-and 1,024 `.2`/legacy prop placements nearest the camera. Flying far enough automatically replaces that
+and 4,096 `.2`/legacy prop placements nearest the camera. Flying far enough automatically replaces that
 window with the next nearby set, so `world` (167 room assets, 11.7M triangles)
 stays responsive without loading everything into RAM. Bad vertices from
 malformed outdoor room batches are discarded before they can corrupt the camera.
@@ -112,16 +112,15 @@ bilinear filtering, alpha cutout and directional lighting. Use the `markers`
 checkbox to hide the remaining object dots while inspecting scenery.
 
 **Tri-Stone:** the **Tri-Stone view** button (or control command `tristone`)
-selects the real Z1 town world (`world`) and places the camera at the supplied
-in-game player coordinate `(3758, -19232.3, 14351)` looking west at
-`(400, -19232.3, 14351)`. The game stores that Y value ten times larger
-(`-192323`); X and Z already use world units. It streams the surrounding
-rooms/props. The native `.2` model reader (`src/map/modelmesh.rs`) plus group/visual
-placement loader (`src/map/townmodels.rs`) now decode the town's building models
-from the `.o3d`/`.2` members of `zone01_town*` media assets. Tri-Stone room
-shells also recover their full tiled-UV attributes (stride 48, UV at +28/+32),
-so the town now renders textured instead of as flat grey shells. The default
-view frames the stairs and forge-canyon approach from the supplied location.
+selects the real Z1 town world (`world`) and frames the forge statue from the
+stair approach at `(3200, -19904, 14650)`, looking south. Match placed objects
+to decoded meshes by their exact name after stripping instance suffixes — a
+short shared prefix such as `z1_town` must not steal a placement. The prop
+scan also reads `z1_modularset` group models (stairs/columns) and the compact
+`world_z1_twn_rm02` record's three index lists, shared float positions and
+stride-48 UVs. Terrain heightfields are still not decoded; a low flat stone
+slab under the real stairs/platforms in the town plaza keeps gaps out of the
+preview.
 
 The **Textures tab** is a native texture workflow: pick an asset, **Scan
 textures**, choose a DDS slot, preview it (DXT1/2/3/4/5, BC4/BC5 and raw
