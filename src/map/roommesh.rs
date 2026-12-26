@@ -116,6 +116,11 @@ fn u32_at(d: &[u8], o: usize) -> Option<u32> {
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 
+fn u64_at(d: &[u8], o: usize) -> Option<u64> {
+    d.get(o..o + 8)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Record {
     name_at: usize,
@@ -639,6 +644,14 @@ pub fn parse_room(dec: &[u8]) -> Result<RoomMesh> {
         .unwrap_or(dec.len());
     let mut recs = find_records(dec, dds_at);
     if recs.is_empty() {
+        if let Some(batches) = parse_compact_batches(dec) {
+            let (origin, scale) = room_transform(dec);
+            return Ok(RoomMesh {
+                origin,
+                scale,
+                batches,
+            });
+        }
         return Err("no glomm batch table found".into());
     }
     recs.retain(|r| r.off < dds_at);
@@ -658,6 +671,66 @@ pub fn parse_room(dec: &[u8]) -> Result<RoomMesh> {
         scale,
         batches,
     })
+}
+
+/// A compact single-record town room (`world_z1_twn_rm02`). Its first
+/// submesh stores 6,592 positions as 3×u16 quantized components followed by
+/// a 19,440-entry u16 index list; the remaining submeshes use a second,
+/// not-yet-decoded stream layout, so only the complete first submesh is read.
+fn parse_compact_batches(dec: &[u8]) -> Option<Vec<Batch>> {
+    let mut at = 0usize;
+    let (data_at, ib_start, ib_bytes, gap) = loop {
+        let rel = dec[at..].windows(6).position(|w| w == b"glomm_")?;
+        at += rel;
+        if at < 3 || dec[at - 3] != 0xff || u16_at(dec, at - 2) != Some(14) {
+            at += 1;
+            continue;
+        }
+        let data_at = at + 14;
+        let ib_bytes = u64_at(dec, data_at + 8)? as usize;
+        let gap = u64_at(dec, data_at + 16)? as usize;
+        let ib_start = data_at + 32;
+        if u32_at(dec, data_at + 28) == Some(2) && ib_bytes.is_multiple_of(2) {
+            break (data_at, ib_start, ib_bytes, gap);
+        }
+        at += 1;
+    };
+    let count = ib_bytes / 2;
+    let mut indices = Vec::with_capacity(count);
+    for i in 0..count {
+        indices.push(u16_at(dec, ib_start + i * 2)?);
+    }
+    while indices.len() % 3 != 0 {
+        indices.pop();
+    }
+    let vc = *indices.iter().max()? as usize + 1;
+    let positions_at = ib_start.checked_add(ib_bytes)?.checked_add(gap)?;
+    if positions_at + vc * 6 > dec.len() {
+        return None;
+    }
+    // Quantized local position: signed 16-bit around the stream midpoint,
+    // converted to the local-unit scale used by the room origin (×10).
+    let positions = (0..vc)
+        .map(|i| -> Option<[f32; 3]> {
+            let o = positions_at + i * 6;
+            Some([
+                (u16_at(dec, o)? as f32 - 32768.0) * 0.1,
+                (u16_at(dec, o + 2)? as f32 - 32768.0) * 0.1,
+                (u16_at(dec, o + 4)? as f32 - 32768.0) * 0.1,
+            ])
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let _ = data_at;
+    Some(vec![Batch {
+        name: "glomm_300d8603".into(),
+        data_offset: ib_start,
+        index_offset: ib_start,
+        position_offset: positions_at,
+        vertex_stride: 6,
+        positions,
+        indices,
+        uvs: Vec::new(),
+    }])
 }
 
 /// Raw batch table layout, for format diagnostics and regression probes.

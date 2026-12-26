@@ -1613,7 +1613,7 @@ impl App {
         self.map_walk_fly = false;
         // User-selected Tri-Stone title-view pose, copied from the running
         // first-person fly camera readout.
-        self.cam_target = [3192.9746, -16667.3955, 15086.7726];
+        self.cam_target = [3192.9746, -16667.395, 15086.772];
         self.cam_yaw = -11.06;
         self.cam_pitch = 0.36;
         self.cam_dist = 100.0;
