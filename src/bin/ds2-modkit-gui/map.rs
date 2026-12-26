@@ -1611,12 +1611,12 @@ impl App {
         }
         self.map_walk = false;
         self.map_walk_fly = false;
-        // In-game coordinates: eye (3758, -19232.3, 14351), looking west at
-        // (400, -19232.3, 14351). The game Y value is ten times the town units.
-        self.cam_target = [400.0, -19232.3, 14351.0];
-        self.cam_yaw = 0.0;
-        self.cam_pitch = 0.0;
-        self.cam_dist = 3358.0;
+        // User-selected Tri-Stone title-view pose, copied from the running
+        // first-person fly camera readout.
+        self.cam_target = [3192.0, -16668.0, 15087.0];
+        self.cam_yaw = -11.06;
+        self.cam_pitch = 0.36;
+        self.cam_dist = 100.0;
         self.map_show_meshes = true;
         self.map_show_markers = false;
         self.map_auto_fit = false;
