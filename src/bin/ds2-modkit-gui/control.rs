@@ -698,6 +698,22 @@ impl App {
                     format!("{msg}; {loaded}; props {}", self.map_props.len())
                 }
             }
+            "walk" | "firstperson" => self.toggle_walk_mode(),
+            "walkpos" => {
+                let vals: Vec<f32> = rest.iter().filter_map(|s| s.parse().ok()).collect();
+                if vals.len() != 3 || !vals.iter().all(|v| v.is_finite()) {
+                    return "err: walkpos <x> <y> <z>".into();
+                }
+                if !self.map_walk {
+                    self.toggle_walk_mode();
+                }
+                self.map_walk_pos = [vals[0], vals[1], vals[2]];
+                self.snap_walk_to_ground();
+                format!(
+                    "walkpos {:.1} {:.1} {:.1}",
+                    self.map_walk_pos[0], self.map_walk_pos[1], self.map_walk_pos[2]
+                )
+            }
             "meshclear" => {
                 let nrooms = self.map_rooms.len();
                 let n: usize = self.map_rooms.iter().map(|r| r.tris.len()).sum();
@@ -707,6 +723,11 @@ impl App {
             "meshtoggle" => {
                 self.map_show_meshes = !self.map_show_meshes;
                 format!("meshes {}", if self.map_show_meshes { "on" } else { "off" })
+            }
+            "roomtoggle" => {
+                self.map_show_rooms = !self.map_show_rooms;
+                self.map_room_cam = None;
+                format!("rooms {}", if self.map_show_rooms { "on" } else { "off" })
             }
             "meshinfo" => {
                 let tris: usize = self.map_rooms.iter().map(|r| r.tris.len()).sum();

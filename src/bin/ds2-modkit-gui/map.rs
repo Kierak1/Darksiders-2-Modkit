@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ds2_modkit::map::{propmesh, roommat, roommesh, texmap, worldmap};
+use ds2_modkit::map::{propmesh, roommat, roommesh, texmap, townmodels, worldmap};
 use ds2_modkit::obsp::payload as obsp_payload;
 use ds2_modkit::pack::{dds, manifest, obpk, upak};
 
@@ -28,7 +28,7 @@ pub(crate) type TriWithUv = ([[f32; 3]; 3], Option<[[f32; 2]; 3]>);
 const MAX_MAP_COORD: f32 = 1.0e9;
 const MAX_ROOM_LOCAL_COORD: f32 = 1.0e7 + 16.0;
 const MAP_ROOM_BUDGET: usize = 24;
-const MAP_PROP_BUDGET: usize = 256;
+const MAP_PROP_BUDGET: usize = 1024;
 
 fn finite_sphere_bounds(center: [f32; 3], radius: f32) -> Option<([f32; 3], [f32; 3])> {
     if !radius.is_finite() || radius < 0.0 || !center.iter().all(|v| v.is_finite()) {
@@ -1342,7 +1342,7 @@ impl App {
             let fbase = f.name.to_lowercase();
             let wanted = [
                 "flora", "flower", "tree", "grass", "fern", "bush", "moss", "leaf", "wood", "rock",
-                "prop", "statue",
+                "prop", "statue", "town",
             ]
             .iter()
             .any(|k| fbase.contains(k));
@@ -1362,6 +1362,11 @@ impl App {
                 Ok((_, payload)) => {
                     let n = decoded.len();
                     decoded.extend(propmesh::parse_props(&payload));
+                    if a.to_lowercase().contains("town") {
+                        if let Ok(group) = decode_group_models(&self.media, &m, a) {
+                            decoded.extend(group);
+                        }
+                    }
                     self.log(format!("map:   {a}: {} records", decoded.len() - n));
                     for (n, d) in propmesh::material_defs(&payload) {
                         defs.entry(roommat::material_key(&n)).or_insert(d);
@@ -1421,7 +1426,11 @@ impl App {
                 .and_then(|e| e.rot)
                 .or(obj.rotation)
                 .unwrap_or([0.0; 3]);
-            let tex_key = roommat::material_key(&mesh.name);
+            let tex_key = roommat::material_key(if mesh.material.is_empty() {
+                &mesh.name
+            } else {
+                &mesh.material
+            });
             let tex_id = self
                 .map_tex_by_name
                 .get(&tex_key)
@@ -1588,33 +1597,94 @@ impl App {
         if self
             .map_world
             .and_then(|i| self.map_world_names.get(i))
-            .is_none_or(|name| !name.eq_ignore_ascii_case("z2_world"))
+            .is_none_or(|name| !name.eq_ignore_ascii_case("world"))
         {
             let Some(idx) = self
                 .map_world_names
                 .iter()
-                .position(|name| name.eq_ignore_ascii_case("z2_world"))
+                .position(|name| name.eq_ignore_ascii_case("world"))
             else {
-                return "err: z2_world not found".into();
+                return "err: world not found".into();
             };
             self.map_world = Some(idx);
             self.load_map_objects(idx);
         }
-        self.cam_target = [-24890.0, 15400.0, 5700.0];
-        self.cam_yaw = -std::f32::consts::FRAC_PI_2;
-        self.cam_pitch = 0.12;
-        self.cam_dist = 1400.0;
+        self.map_walk = false;
+        self.cam_target = [3140.0, -19600.0, 14450.0];
+        self.cam_yaw = std::f32::consts::FRAC_PI_2;
+        self.cam_pitch = 0.10;
+        self.cam_dist = 1000.0;
         self.map_show_meshes = true;
         self.map_show_markers = false;
         self.map_auto_fit = false;
         self.map_room_cam = None;
         let msg = self.queue_world_rooms();
         format!(
-            "Tri-Stone camera eye ({:.0}, {:.0}, {:.0}) looking +Y; {msg}",
+            "Tri-Stone camera eye ({:.0}, {:.0}, {:.0}); {msg}",
             self.camera_eye()[0],
             self.camera_eye()[1],
             self.camera_eye()[2]
         )
+    }
+
+    fn walk_view_target(&self) -> [f32; 3] {
+        let (sp, cp) = self.cam_pitch.sin_cos();
+        let (sy, cy) = self.cam_yaw.sin_cos();
+        let dir = [cp * cy, cp * sy, sp];
+        [
+            self.map_walk_pos[0] - dir[0] * self.cam_dist,
+            self.map_walk_pos[1] - dir[1] * self.cam_dist,
+            self.map_walk_pos[2] - dir[2] * self.cam_dist,
+        ]
+    }
+
+    /// Switch between orbit inspection and a ground-height first-person walk.
+    pub(crate) fn toggle_walk_mode(&mut self) -> String {
+        self.map_walk = !self.map_walk;
+        if self.map_walk {
+            let eye = self.camera_eye();
+            self.cam_dist = 100.0;
+            self.map_walk_pos = eye;
+            self.snap_walk_to_ground();
+            self.map_show_markers = false;
+            self.cam_target = self.walk_view_target();
+            format!(
+                "first-person walk at ({:.0}, {:.0}, {:.0})",
+                self.map_walk_pos[0], self.map_walk_pos[1], self.map_walk_pos[2]
+            )
+        } else {
+            self.cam_target = self.map_walk_pos;
+            self.cam_pitch = self.cam_pitch.clamp(-1.2, 1.2);
+            self.cam_dist = 1400.0;
+            "orbit camera".into()
+        }
+    }
+
+    pub(crate) fn snap_walk_to_ground(&mut self) {
+        const EYE_HEIGHT: f32 = 180.0;
+        let ceiling = self.map_walk_pos[2] - 20.0;
+        let mut best: Option<f32> = None;
+        for room in &self.map_rooms {
+            for (tri, _) in &room.tris {
+                if let Some(z) = triangle_height(*tri, self.map_walk_pos[0], self.map_walk_pos[1]) {
+                    if z <= ceiling && best.is_none_or(|b| z > b) {
+                        best = Some(z);
+                    }
+                }
+            }
+        }
+        for prop in &self.map_props {
+            for (tri, _) in &prop.tris {
+                if let Some(z) = triangle_height(*tri, self.map_walk_pos[0], self.map_walk_pos[1]) {
+                    if z <= ceiling && best.is_none_or(|b| z > b) {
+                        best = Some(z);
+                    }
+                }
+            }
+        }
+        if let Some(z) = best {
+            self.map_walk_pos[2] = z + EYE_HEIGHT;
+        }
     }
 
     pub(crate) fn map_ui(&mut self, ui: &mut egui::Ui) {
@@ -1720,6 +1790,14 @@ impl App {
                 self.log(format!("map: {msg}"));
             }
             if ui
+                .selectable_label(self.map_walk, "First person")
+                .on_hover_text("ground-height walking mode: WASD walk, drag to look, Shift to run")
+                .clicked()
+            {
+                let msg = self.toggle_walk_mode();
+                self.log(format!("map: {msg}"));
+            }
+            if ui
                 .button("Materials")
                 .on_hover_text("color room batches from their source meshes (zone material scan)")
                 .clicked()
@@ -1731,6 +1809,9 @@ impl App {
                 self.clear_rooms();
             }
             ui.checkbox(&mut self.map_show_meshes, "show meshes");
+            if ui.checkbox(&mut self.map_show_rooms, "rooms").changed() {
+                self.map_room_cam = None;
+            }
             ui.checkbox(&mut self.map_show_markers, "markers");
             if ui.button("Texture...").clicked() {
                 if let Some(path) = rfd::FileDialog::new()
@@ -1936,8 +2017,9 @@ impl App {
                             .map_tex_override
                             .as_ref()
                             .map(|(_, t)| t.as_ref());
+                        let rooms: &[RoomLayer] = if self.map_show_rooms { &self.map_rooms } else { &[] };
                         let img = render::rasterize_room(
-                            &self.map_rooms,
+                            rooms,
                             &self.map_props,
                             &self.map_textures,
                             tex,
@@ -1967,10 +2049,13 @@ impl App {
                         );
                     }
                 }
-                // grid on the ground plane (z = target z)
+                // Grid and target ring are orbit helpers; hide them in first person.
                 let gz = self.cam_target[2];
                 let step = (self.cam_dist / 6.0).max(500.0);
                 for g in -8..=8 {
+                    if self.map_walk {
+                        continue;
+                    }
                     let a = [g as f32 * step, -8.0 * step, gz];
                     let b = [g as f32 * step, 8.0 * step, gz];
                     if let (Some((pa, _)), Some((pb, _))) = (self.project(a, rect), self.project(b, rect)) {
@@ -1982,13 +2067,15 @@ impl App {
                         painter.line_segment([pa, pb], egui::Stroke::new(1.0, egui::Color32::from_gray(38)));
                     }
                 }
+                if !self.map_walk {
                 if let Some((o, _)) = self.project(self.cam_target, rect) {
                     painter.circle_stroke(o, 7.0, egui::Stroke::new(1.0, egui::Color32::from_gray(90)));
+                }
                 }
                 // A primary drag that starts on a marker moves that object;
                 // empty-space drags still orbit.
                 let was_map_dragging = self.map_drag.is_some();
-                if self.map_drag.is_none() && response.drag_started_by(egui::PointerButton::Primary)
+                if !self.map_walk && self.map_drag.is_none() && response.drag_started_by(egui::PointerButton::Primary)
                 {
                     let press =
                         ui.input(|i| i.pointer.press_origin()).or(response.interact_pointer_pos());
@@ -2019,6 +2106,10 @@ impl App {
                     let drag = response.drag_delta();
                     if response.dragged_by(egui::PointerButton::Primary) {
                         self.cam_yaw -= drag.x * 0.006;
+                        if self.map_walk {
+                            self.cam_pitch = (self.cam_pitch + drag.y * 0.006).clamp(-1.3, 1.3);
+                            cam_input = true;
+                        } else {
                         // Continuous orbit: past a pole, flip yaw so the user can
                         // keep rotating instead of hitting a hard clamp.
                         let mut p = self.cam_pitch + drag.y * 0.006;
@@ -2031,10 +2122,11 @@ impl App {
                         }
                         self.cam_pitch = p.clamp(-1.55, 1.55);
                         cam_input = true;
+                        }
                     }
-                    if response.dragged_by(egui::PointerButton::Secondary)
+                    if !self.map_walk && (response.dragged_by(egui::PointerButton::Secondary)
                         || response.dragged_by(egui::PointerButton::Middle)
-                    {
+                    ) {
                         let k = self.cam_dist * 0.0016;
                         if let Some((_, right, up)) = self.map_camera().axes() {
                             for kk in 0..3 {
@@ -2054,7 +2146,7 @@ impl App {
                     let mut keys_down = false;
                     if keyboard_active {
                         let (fwd, right) = mapdrag::horizontal_basis(self.cam_yaw);
-                        let speed = (self.cam_dist * 0.65).clamp(500.0, 200_000.0);
+                        let walk_speed = if self.map_walk { 650.0 } else { (self.cam_dist * 0.65).clamp(500.0, 200_000.0) };
                         ui.ctx().input(|i| {
                             let f = (i.key_down(egui::Key::W)
                                 || i.key_down(egui::Key::ArrowUp)) as i32
@@ -2070,22 +2162,28 @@ impl App {
                                 i.key_down(egui::Key::E) as i32 - i.key_down(egui::Key::Q) as i32;
                             if f != 0 || r != 0 || u != 0 {
                                 keys_down = true;
-                                let boost = if i.modifiers.shift { 4.0 } else { 1.0 };
-                                let speed = speed * boost * i.stable_dt.min(0.1);
+                                let boost = if i.modifiers.shift { if self.map_walk { 2.5 } else { 4.0 } } else { 1.0 };
+                                let speed = walk_speed * boost * i.stable_dt.min(0.1);
                                 mx = (fwd[0] * f as f32 + right[0] * r as f32) * speed;
                                 my = (fwd[1] * f as f32 + right[1] * r as f32) * speed;
-                                mz = u as f32 * speed;
+                                mz = if self.map_walk { 0.0 } else { u as f32 * speed };
                             }
                         });
                     }
                     if keys_down {
                         ui.ctx().request_repaint();
-                        for k in 0..3 {
-                            self.cam_target[k] += [mx, my, mz][k];
+                        if self.map_walk {
+                            self.map_walk_pos[0] += mx;
+                            self.map_walk_pos[1] += my;
+                            self.snap_walk_to_ground();
+                        } else {
+                            for k in 0..3 {
+                                self.cam_target[k] += [mx, my, mz][k];
+                            }
                         }
                         cam_input = true;
                     }
-                    if response.hovered() && wheel != 0.0 {
+                    if !self.map_walk && response.hovered() && wheel != 0.0 {
                         // One step per scroll event, exponential so a notch changes
                         // the distance by a fixed percentage at any scale.
                         let factor = (1.0 - wheel * 0.0015).clamp(0.5, 2.0);
@@ -2096,6 +2194,10 @@ impl App {
                 if cam_input {
                     self.map_interact_until =
                         Some(Instant::now() + Duration::from_millis(250));
+                }
+                if self.map_walk {
+                    self.cam_target = self.walk_view_target();
+                    self.map_room_cam = None;
                 }
                 let mut drawn = 0usize;
                 // Egui tessellates every marker each frame; cap the marker
@@ -2164,12 +2266,16 @@ impl App {
                     }
                 }
                 let eye = self.camera_eye();
+                let help = if self.map_walk {
+                    "FIRST PERSON | drag mouse to look | WASD walk | Shift run | ground-height follow"
+                } else {
+                    "LMB orbit | RMB/MMB pan | wheel zoom | drag a marker to move | WASD glide | Q/E down/up | Shift boost"
+                };
                 painter.text(
                     rect.left_top() + egui::vec2(8.0, 6.0),
                     egui::Align2::LEFT_TOP,
                     format!(
-                        "{drawn} drawn | LMB orbit | RMB/MMB pan | wheel zoom | drag a marker to move\n\
-                         WASD glide over the view | Q/E down/up | Shift boost\n\
+                        "{drawn} drawn | {help}\n\
                          eye ({:.0}, {:.0}, {:.0})  ->  target ({:.0}, {:.0}, {:.0})   yaw {:.2} pitch {:.2} dist {:.0}",
                         eye[0], eye[1], eye[2],
                         self.cam_target[0], self.cam_target[1], self.cam_target[2],
@@ -2183,7 +2289,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label("camera:");
                     let (fwd, right) = mapdrag::horizontal_basis(self.cam_yaw);
-                    let step = (self.cam_dist * 0.25).max(200.0);
+                    let step = if self.map_walk { 260.0 } else { (self.cam_dist * 0.25).max(200.0) };
                     let mut mv = [0.0f32; 3];
                     if ui.button("Left").clicked() {
                         mv = [-right[0] * step, -right[1] * step, 0.0];
@@ -2197,10 +2303,10 @@ impl App {
                     if ui.button("Back").clicked() {
                         mv = [-fwd[0] * step, -fwd[1] * step, 0.0];
                     }
-                    if ui.button("Up").clicked() {
+                    if ui.button("Up").clicked() && !self.map_walk {
                         mv[2] = step;
                     }
-                    if ui.button("Down").clicked() {
+                    if ui.button("Down").clicked() && !self.map_walk {
                         mv[2] = -step;
                     }
                     if ui
@@ -2208,12 +2314,23 @@ impl App {
                         .clicked()
                     {
                         if let Some(i) = self.map_selected {
-                            self.cam_target = self.object_position(i);
+                            let pos = self.object_position(i);
+                            if self.map_walk {
+                                self.map_walk_pos = [pos[0], pos[1], pos[2] + 180.0];
+                            } else {
+                                self.cam_target = pos;
+                            }
                         }
                     }
                     if mv != [0.0; 3] {
-                        for (k, m) in mv.iter().enumerate() {
-                            self.cam_target[k] += m;
+                        if self.map_walk {
+                            self.map_walk_pos[0] += mv[0];
+                            self.map_walk_pos[1] += mv[1];
+                            self.snap_walk_to_ground();
+                        } else {
+                            for (k, m) in mv.iter().enumerate() {
+                                self.cam_target[k] += m;
+                            }
                         }
                         self.map_interact_until =
                             Some(Instant::now() + Duration::from_millis(250));
@@ -2359,6 +2476,25 @@ impl App {
     }
 }
 
+/// Height of a horizontal-plane triangle hit, if `(x, y)` lies inside it.
+fn triangle_height(p: [[f32; 3]; 3], x: f32, y: f32) -> Option<f32> {
+    let minx = p[0][0].min(p[1][0]).min(p[2][0]);
+    let maxx = p[0][0].max(p[1][0]).max(p[2][0]);
+    let miny = p[0][1].min(p[1][1]).min(p[2][1]);
+    let maxy = p[0][1].max(p[1][1]).max(p[2][1]);
+    if x < minx || x > maxx || y < miny || y > maxy {
+        return None;
+    }
+    let den = (p[1][1] - p[2][1]) * (p[0][0] - p[2][0]) + (p[2][0] - p[1][0]) * (p[0][1] - p[2][1]);
+    if den.abs() < 1e-4 {
+        return None;
+    }
+    let a = ((p[1][1] - p[2][1]) * (x - p[2][0]) + (p[2][0] - p[1][0]) * (y - p[2][1])) / den;
+    let b = ((p[2][1] - p[0][1]) * (x - p[2][0]) + (p[0][0] - p[2][0]) * (y - p[2][1])) / den;
+    let c = 1.0 - a - b;
+    (a >= -0.001 && b >= -0.001 && c >= -0.001).then(|| a * p[0][2] + b * p[1][2] + c * p[2][2])
+}
+
 /// Replace worlds.bin through a sibling temp so a failed write keeps the old
 /// file intact. The one-time `.bak` stays the pre-first-write baseline.
 fn write_worlds_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -2387,6 +2523,20 @@ fn decode_asset_payload(
     let carved = upak::carve(media, m, entry).map_err(|e| format!("carve {full}: {e}"))?;
     let payload = obpk::decompress(&carved).map_err(|e| format!("decompress {full}: {e}"))?;
     Ok((full, payload.1))
+}
+
+/// Decode grouped `.2` models placed by `.o3d` objects in a media env asset.
+fn decode_group_models(
+    media: &Path,
+    m: &manifest::Manifest,
+    asset: &str,
+) -> Result<Vec<propmesh::PropMesh>, String> {
+    let entry = m
+        .find(asset)
+        .ok_or_else(|| format!("asset not found: {asset}"))?;
+    let carved = upak::carve(media, m, entry).map_err(|e| e.to_string())?;
+    let (_, payload) = obpk::decompress(&carved).map_err(|e| e.to_string())?;
+    townmodels::parse_group_models(&carved, &payload).map_err(|e| e.to_string())
 }
 
 /// Carve + decompress + parse one maps room asset (thread-safe).
@@ -2447,6 +2597,7 @@ mod tests {
     fn test_mesh() -> propmesh::PropMesh {
         propmesh::PropMesh {
             name: "test_material".into(),
+            material: "test_material".into(),
             positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
             indices: vec![0, 1, 2],
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
@@ -2498,6 +2649,10 @@ mod tests {
             scale: 10.0,
             batches: vec![roommesh::Batch {
                 name: "glomm_test".into(),
+                data_offset: 0,
+                index_offset: 0,
+                position_offset: 0,
+                vertex_stride: 0,
                 positions,
                 indices,
                 uvs: Vec::new(),

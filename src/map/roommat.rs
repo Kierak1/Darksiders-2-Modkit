@@ -325,6 +325,10 @@ mod tests {
             scale: 1.0,
             batches: vec![Batch {
                 name: "glomm_test".into(),
+                data_offset: 0,
+                index_offset: 0,
+                position_offset: 0,
+                vertex_stride: 0,
                 positions: scaled_a.to_vec(),
                 indices: vec![0, 1, 2],
                 uvs: Vec::new(),

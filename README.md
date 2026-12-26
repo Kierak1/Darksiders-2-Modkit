@@ -94,6 +94,12 @@ on-screen `Fwd` button now move toward the scene. Left-drag orbits, right/middle
 drag pans, and the wheel zooms. Keyboard input is ignored while typing in a
 field. The camera is upright (zero is the ground, not the ceiling).
 
+**First person:** click **First person** (or send control command `walk`) to
+switch between orbit inspection and walking mode. Drag the mouse to look, `WASD`
+walks over the viewport at human scale, `Shift` runs, and the camera follows
+the ground height under the loaded room/prop triangles. `walkpos x y z` teleports
+the walker. Clicking the button again returns to the orbit camera.
+
 **Large worlds:** **Load nearby rooms** keeps a bounded window of the 24 rooms
 and 256 props nearest the camera. Flying far enough automatically replaces that
 window with the next nearby set, so `world` (167 room assets, 11.7M triangles)
@@ -104,10 +110,14 @@ bilinear filtering, alpha cutout and directional lighting. Use the `markers`
 checkbox to hide the remaining object dots while inspecting scenery.
 
 **Tri-Stone:** the **Tri-Stone view** button (or control command `tristone`)
-selects `z2_world`, puts the orbit camera at the town coordinates
-`(-24889, 14010, 5868)` looking north toward `(-24890, 15400, 5700)` and hides
-markers. It streams the rooms and props around that point. Main town building `.2` models are not decoded by
-the map viewer yet, so only the supported room/prop geometry is shown.
+selects the real Z1 town world (`world`), puts the camera near the forge
+coordinates `(3140, -19600, 14450)` and streams the surrounding rooms and
+props. The native `.2` model reader (`src/map/modelmesh.rs`) plus group/visual
+placement loader (`src/map/townmodels.rs`) now decode the town's building models
+from the `.o3d`/`.2` members of `zone01_town*` media assets. Tri-Stone room
+shells also recover their full tiled-UV attributes (stride 48, UV at +28/+32),
+so the town now renders textured instead of as flat grey shells. Viewpoint
+alignment for the exact reference screenshot is still being tuned.
 
 The **Textures tab** is a native texture workflow: pick an asset, **Scan
 textures**, choose a DDS slot, preview it (DXT1/2/3/4/5, BC4/BC5 and raw

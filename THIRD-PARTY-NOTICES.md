@@ -18,6 +18,9 @@ is not bundled or required at runtime.
   `src/bin/ds2-modkit-gui/resources.rs`): member names/type IDs, the
   single-stream and chunk-per-member layouts, safe relative names, and
   collision-safe read-only extraction.
+- **`.2` model geometry reader** (`src/map/modelmesh.rs`): static/skinned
+  vertex streams, material ranges and UV extraction, adapted from
+  Darkstractor `formats/model.py`.
 
 The texture import/rebake/repack path is this modkit's own write pipeline,
 not a Darkstractor feature. Darkstractor itself is read-only.

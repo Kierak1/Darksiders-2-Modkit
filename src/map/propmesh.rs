@@ -25,6 +25,8 @@ type TriWithUv = ([[f32; 3]; 3], Option<[[f32; 2]; 3]>);
 #[derive(Debug, Clone)]
 pub struct PropMesh {
     pub name: String,
+    /// Material record used for the diffuse binding; normally the record name.
+    pub material: String,
     pub positions: Vec<[f32; 3]>,
     pub indices: Vec<u16>,
     pub uvs: Vec<[f32; 2]>,
@@ -227,6 +229,7 @@ fn decode_record(d: &[u8], rec: &Record, colors: &HashMap<String, [u8; 3]>) -> O
     };
     Some(PropMesh {
         name: rec.name.clone(),
+        material: rec.name.clone(),
         positions,
         indices,
         uvs,

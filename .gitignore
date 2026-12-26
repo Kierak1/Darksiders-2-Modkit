@@ -12,3 +12,6 @@ __pycache__/
 /graphify-out/
 /MODLOG.md
 /docs/
+
+# Local IDA database and reversing scratch (game-derived)
+/ida/

@@ -22,6 +22,11 @@ const MAX_WORLD_COORD: f32 = 1.0e9;
 #[derive(Debug, Clone)]
 pub struct Batch {
     pub name: String,
+    /// Raw geometry region and resolved stream offsets (format diagnostics).
+    pub data_offset: usize,
+    pub index_offset: usize,
+    pub position_offset: usize,
+    pub vertex_stride: usize,
     /// Local room-space positions.
     pub positions: Vec<[f32; 3]>,
     /// u16 triangle list (one trailing index may be dropped by the reader).
@@ -358,7 +363,9 @@ fn uv_score(
     for i in (0..vc).step_by(step) {
         for off in [u_off, v_off] {
             let val = at(i, off)?;
-            if !(-0.06..=1.06).contains(&val) {
+            // Tiled stone/metal walls repeat outside 0..1; keep finite values
+            // with a sane bound instead of assuming every UV is an atlas UV.
+            if !(-16.0..=16.0).contains(&val) {
                 return None;
             }
         }
@@ -461,7 +468,7 @@ fn find_uvs(
     ib: usize,
     _ic: usize,
     tail: usize,
-    end: usize,
+    _end: usize,
     indices: &[u16],
 ) -> Option<Vec<[f32; 2]>> {
     let vc = rec.vc;
@@ -470,7 +477,10 @@ fn find_uvs(
     }
     let mut best: Option<(f64, usize)> = None;
     for stride in [16usize, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68] {
-        if tail + vc * stride > end {
+        // The next glomm record offset can cut through this batch's final
+        // attribute rows (TWN rm03: 1810 vertices, only 1785 before `end`).
+        // The payload still contains the complete stream, so bound by payload.
+        if tail + vc * stride > dec.len() {
             continue;
         }
         if let Some((score, _)) = scan_attr_uvs(dec, tail, vc, stride, indices) {
@@ -573,6 +583,10 @@ fn extract_batch(dec: &[u8], rec: &Record, end: usize) -> Option<Batch> {
     let uvs = find_uvs(dec, rec, ib, ic, pos_at + rec.vc * 12, end, &indices).unwrap_or_default();
     Some(Batch {
         name: rec.name(dec).to_string(),
+        data_offset: rec.off,
+        index_offset: ib,
+        position_offset: pos_at,
+        vertex_stride: rec.stride,
         positions,
         indices,
         uvs,
@@ -644,6 +658,23 @@ pub fn parse_room(dec: &[u8]) -> Result<RoomMesh> {
         scale,
         batches,
     })
+}
+
+/// Raw batch table layout, for format diagnostics and regression probes.
+pub fn diagnose_layout(dec: &[u8]) -> Vec<(String, usize, usize, usize, usize)> {
+    let dds_at = dec
+        .windows(4)
+        .position(|w| w == b"DDS ")
+        .unwrap_or(dec.len());
+    let mut recs = find_records(dec, dds_at);
+    recs.retain(|r| r.off < dds_at);
+    recs.iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let end = recs.get(i + 1).map(|n| n.off).unwrap_or(dds_at);
+            (r.name(dec).to_string(), r.off, end, r.vc, r.stride)
+        })
+        .collect()
 }
 
 #[cfg(test)]
