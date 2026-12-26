@@ -714,9 +714,9 @@ fn parse_compact_batches(dec: &[u8]) -> Option<Vec<Batch>> {
         .map(|i| -> Option<[f32; 3]> {
             let o = positions_at + i * 6;
             Some([
-                (u16_at(dec, o)? as f32 - 32768.0) * 0.1,
-                (u16_at(dec, o + 2)? as f32 - 32768.0) * 0.1,
-                (u16_at(dec, o + 4)? as f32 - 32768.0) * 0.1,
+                (u16_at(dec, o)? as f32 - 29380.0) * 0.1,
+                (u16_at(dec, o + 2)? as f32 - 29380.0) * 0.1,
+                (u16_at(dec, o + 4)? as f32 - 29380.0) * 0.1,
             ])
         })
         .collect::<Option<Vec<_>>>()?;
