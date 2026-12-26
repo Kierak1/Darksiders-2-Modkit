@@ -26,6 +26,12 @@
         "PYTHONIOENCODING": "utf-8"
       },
       "description": "Graphify source-map MCP server for Darksiders 2 Modkit. Refresh from the workspace with `graphify update \"D:\\DSH\\Darksiders 2 Modkit\" --force`."
+    },
+    "ida": {
+      "type": "http",
+      "url": "http://127.0.0.1:13337/mcp",
+      "enabled": true,
+      "description": "Project-owned headless IDA MCP server. Start it from this workspace with tools/start-ida-mcp.ps1; it uses ida/ida-mcp-env and ida/Darksiders2.exe.i64, not OpenCode's environment."
     }
   }
 }
