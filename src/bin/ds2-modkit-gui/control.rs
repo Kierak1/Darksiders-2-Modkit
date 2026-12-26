@@ -688,6 +688,16 @@ impl App {
                     format!("{loaded}; props {}", self.map_props.len())
                 }
             }
+            "tristone" | "tri-stone" => {
+                let msg = self.open_tristone_view();
+                if msg.starts_with("err") {
+                    msg
+                } else {
+                    self.log(format!("map: {msg}"));
+                    let loaded = self.flush_room_queue();
+                    format!("{msg}; {loaded}; props {}", self.map_props.len())
+                }
+            }
             "meshclear" => {
                 let nrooms = self.map_rooms.len();
                 let n: usize = self.map_rooms.iter().map(|r| r.tris.len()).sum();

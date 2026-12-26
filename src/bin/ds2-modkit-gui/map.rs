@@ -1582,6 +1582,41 @@ impl App {
         self.cam_dist = span.max(2000.0) * 1.2;
     }
 
+    /// Place the orbit camera in the Tri-Stone town area and stream the
+    /// surrounding rooms/props.
+    pub(crate) fn open_tristone_view(&mut self) -> String {
+        if self
+            .map_world
+            .and_then(|i| self.map_world_names.get(i))
+            .is_none_or(|name| !name.eq_ignore_ascii_case("z2_world"))
+        {
+            let Some(idx) = self
+                .map_world_names
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case("z2_world"))
+            else {
+                return "err: z2_world not found".into();
+            };
+            self.map_world = Some(idx);
+            self.load_map_objects(idx);
+        }
+        self.cam_target = [-24890.0, 15400.0, 5700.0];
+        self.cam_yaw = -std::f32::consts::FRAC_PI_2;
+        self.cam_pitch = 0.12;
+        self.cam_dist = 1400.0;
+        self.map_show_meshes = true;
+        self.map_show_markers = false;
+        self.map_auto_fit = false;
+        self.map_room_cam = None;
+        let msg = self.queue_world_rooms();
+        format!(
+            "Tri-Stone camera eye ({:.0}, {:.0}, {:.0}) looking +Y; {msg}",
+            self.camera_eye()[0],
+            self.camera_eye()[1],
+            self.camera_eye()[2]
+        )
+    }
+
     pub(crate) fn map_ui(&mut self, ui: &mut egui::Ui) {
         self.sync_prop_previews();
         let mut load_world: Option<usize> = None;
@@ -1674,6 +1709,14 @@ impl App {
                 .clicked()
             {
                 let msg = self.queue_world_rooms();
+                self.log(format!("map: {msg}"));
+            }
+            if ui
+                .button("Tri-Stone view")
+                .on_hover_text("jump the camera to the Tri-Stone town area")
+                .clicked()
+            {
+                let msg = self.open_tristone_view();
                 self.log(format!("map: {msg}"));
             }
             if ui
@@ -2063,6 +2106,9 @@ impl App {
                     15000
                 };
                 for (i, o) in self.map_objects.iter().enumerate() {
+                    if !self.map_show_markers {
+                        break;
+                    }
                     if !self.class_enabled(&o.class) {
                         continue;
                     }

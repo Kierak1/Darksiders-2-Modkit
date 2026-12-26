@@ -103,6 +103,12 @@ Map textures use 512px previews, and the renderer uses perspective-correct UVs,
 bilinear filtering, alpha cutout and directional lighting. Use the `markers`
 checkbox to hide the remaining object dots while inspecting scenery.
 
+**Tri-Stone:** the **Tri-Stone view** button (or control command `tristone`)
+selects `z2_world`, puts the orbit camera at the town coordinates
+`(-24889, 14010, 5868)` looking north toward `(-24890, 15400, 5700)` and hides
+markers. It streams the rooms and props around that point. Main town building `.2` models are not decoded by
+the map viewer yet, so only the supported room/prop geometry is shown.
+
 The **Textures tab** is a native texture workflow: pick an asset, **Scan
 textures**, choose a DDS slot, preview it (DXT1/2/3/4/5, BC4/BC5 and raw
 layouts; colour, opaque and alpha views), **Export DDS**, or **Import
