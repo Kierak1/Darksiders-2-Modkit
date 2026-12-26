@@ -2013,7 +2013,9 @@ impl App {
                     egui::Sense::click_and_drag(),
                 );
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 2.0, egui::Color32::from_gray(16));
+                // Daylight backdrop for scenery; the raster image is transparent
+                // where no triangle covers it, so this is the sky/fog colour.
+                painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(35, 55, 65));
                 // This frame's raw wheel delta (egui's smoothed delta decays
                 // over several frames and would multiply the zoom step).
                 let wheel = ui.ctx().input(|i| {

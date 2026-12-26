@@ -176,7 +176,7 @@ fn face_shade(normal: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3], eye: [f32
     }
     let diffuse = (n[0] * LIGHT_DIR[0] + n[1] * LIGHT_DIR[1] + n[2] * LIGHT_DIR[2]).max(0.0);
     let hemisphere = 0.5 + 0.5 * n[2];
-    (0.42 + 0.47 * diffuse + 0.18 * hemisphere).min(1.0)
+    (0.55 + 0.42 * diffuse + 0.18 * hemisphere).min(1.15)
 }
 
 /// Resolve a triangle's texture once, before the pixel loop: the override wins
