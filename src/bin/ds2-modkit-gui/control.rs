@@ -699,12 +699,36 @@ impl App {
                 }
             }
             "walk" | "firstperson" => self.toggle_walk_mode(),
+            "fly" | "firstpersonfly" => self.toggle_fly_mode(),
+            "flypos" => {
+                let vals: Vec<f32> = rest.iter().filter_map(|s| s.parse().ok()).collect();
+                if !(vals.len() == 3 || vals.len() == 5) || !vals.iter().all(|v| v.is_finite()) {
+                    return "err: flypos <x> <y> <z> [yaw pitch]".into();
+                }
+                if !(self.map_walk && self.map_walk_fly) {
+                    self.toggle_fly_mode();
+                }
+                self.map_walk_pos = [vals[0], vals[1], vals[2]];
+                if vals.len() == 5 {
+                    self.cam_yaw = vals[3];
+                    self.cam_pitch = vals[4].clamp(-1.3, 1.3);
+                }
+                self.cam_target = self.walk_view_target();
+                format!(
+                    "flypos {:.2} {:.2} {:.2} yaw {:.3} pitch {:.3}",
+                    self.map_walk_pos[0],
+                    self.map_walk_pos[1],
+                    self.map_walk_pos[2],
+                    self.cam_yaw,
+                    self.cam_pitch
+                )
+            }
             "walkpos" => {
                 let vals: Vec<f32> = rest.iter().filter_map(|s| s.parse().ok()).collect();
                 if vals.len() != 3 || !vals.iter().all(|v| v.is_finite()) {
                     return "err: walkpos <x> <y> <z>".into();
                 }
-                if !self.map_walk {
+                if !(self.map_walk && !self.map_walk_fly) {
                     self.toggle_walk_mode();
                 }
                 self.map_walk_pos = [vals[0], vals[1], vals[2]];

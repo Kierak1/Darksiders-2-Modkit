@@ -1610,10 +1610,13 @@ impl App {
             self.load_map_objects(idx);
         }
         self.map_walk = false;
-        self.cam_target = [3140.0, -19600.0, 14450.0];
-        self.cam_yaw = std::f32::consts::FRAC_PI_2;
-        self.cam_pitch = 0.10;
-        self.cam_dist = 1000.0;
+        self.map_walk_fly = false;
+        // In-game coordinates: eye (3758, -19232.3, 14351), looking west at
+        // (400, -19232.3, 14351). The game Y value is ten times the town units.
+        self.cam_target = [400.0, -19232.3, 14351.0];
+        self.cam_yaw = 0.0;
+        self.cam_pitch = 0.0;
+        self.cam_dist = 3358.0;
         self.map_show_meshes = true;
         self.map_show_markers = false;
         self.map_auto_fit = false;
@@ -1627,7 +1630,7 @@ impl App {
         )
     }
 
-    fn walk_view_target(&self) -> [f32; 3] {
+    pub(crate) fn walk_view_target(&self) -> [f32; 3] {
         let (sp, cp) = self.cam_pitch.sin_cos();
         let (sy, cy) = self.cam_yaw.sin_cos();
         let dir = [cp * cy, cp * sy, sp];
@@ -1638,26 +1641,58 @@ impl App {
         ]
     }
 
+    fn leave_first_person(&mut self) -> String {
+        self.map_walk = false;
+        self.map_walk_fly = false;
+        self.cam_target = self.map_walk_pos;
+        self.cam_pitch = self.cam_pitch.clamp(-1.2, 1.2);
+        self.cam_dist = 1400.0;
+        "orbit camera".into()
+    }
+
     /// Switch between orbit inspection and a ground-height first-person walk.
     pub(crate) fn toggle_walk_mode(&mut self) -> String {
-        self.map_walk = !self.map_walk;
-        if self.map_walk {
-            let eye = self.camera_eye();
-            self.cam_dist = 100.0;
-            self.map_walk_pos = eye;
-            self.snap_walk_to_ground();
-            self.map_show_markers = false;
-            self.cam_target = self.walk_view_target();
-            format!(
-                "first-person walk at ({:.0}, {:.0}, {:.0})",
-                self.map_walk_pos[0], self.map_walk_pos[1], self.map_walk_pos[2]
-            )
-        } else {
-            self.cam_target = self.map_walk_pos;
-            self.cam_pitch = self.cam_pitch.clamp(-1.2, 1.2);
-            self.cam_dist = 1400.0;
-            "orbit camera".into()
+        if self.map_walk && !self.map_walk_fly {
+            return self.leave_first_person();
         }
+        let eye = if self.map_walk {
+            self.map_walk_pos
+        } else {
+            self.camera_eye()
+        };
+        self.map_walk = true;
+        self.map_walk_fly = false;
+        self.cam_dist = 100.0;
+        self.map_walk_pos = eye;
+        self.snap_walk_to_ground();
+        self.map_show_markers = false;
+        self.cam_target = self.walk_view_target();
+        format!(
+            "first-person walk at ({:.1}, {:.1}, {:.1})",
+            self.map_walk_pos[0], self.map_walk_pos[1], self.map_walk_pos[2]
+        )
+    }
+
+    /// Six-axis first-person camera: mouse look, WASD along view, Q/E down/up.
+    pub(crate) fn toggle_fly_mode(&mut self) -> String {
+        if self.map_walk && self.map_walk_fly {
+            return self.leave_first_person();
+        }
+        let eye = if self.map_walk {
+            self.map_walk_pos
+        } else {
+            self.camera_eye()
+        };
+        self.map_walk = true;
+        self.map_walk_fly = true;
+        self.cam_dist = 100.0;
+        self.map_walk_pos = eye;
+        self.map_show_markers = false;
+        self.cam_target = self.walk_view_target();
+        format!(
+            "first-person fly at ({:.2}, {:.2}, {:.2})",
+            self.map_walk_pos[0], self.map_walk_pos[1], self.map_walk_pos[2]
+        )
     }
 
     pub(crate) fn snap_walk_to_ground(&mut self) {
@@ -1790,11 +1825,21 @@ impl App {
                 self.log(format!("map: {msg}"));
             }
             if ui
-                .selectable_label(self.map_walk, "First person")
+                .selectable_label(self.map_walk && !self.map_walk_fly, "First person walk")
                 .on_hover_text("ground-height walking mode: WASD walk, drag to look, Shift to run")
                 .clicked()
             {
                 let msg = self.toggle_walk_mode();
+                self.log(format!("map: {msg}"));
+            }
+            if ui
+                .selectable_label(self.map_walk && self.map_walk_fly, "First person fly")
+                .on_hover_text(
+                    "free camera: drag to look, WASD along view, Q/E down/up, Shift boost",
+                )
+                .clicked()
+            {
+                let msg = self.toggle_fly_mode();
                 self.log(format!("map: {msg}"));
             }
             if ui
@@ -2146,7 +2191,15 @@ impl App {
                     let mut keys_down = false;
                     if keyboard_active {
                         let (fwd, right) = mapdrag::horizontal_basis(self.cam_yaw);
-                        let walk_speed = if self.map_walk { 650.0 } else { (self.cam_dist * 0.65).clamp(500.0, 200_000.0) };
+                        let (sp, cp) = self.cam_pitch.sin_cos();
+                        let (sy, cy) = self.cam_yaw.sin_cos();
+                        let move_speed = if self.map_walk_fly {
+                            900.0
+                        } else if self.map_walk {
+                            650.0
+                        } else {
+                            (self.cam_dist * 0.65).clamp(500.0, 200_000.0)
+                        };
                         ui.ctx().input(|i| {
                             let f = (i.key_down(egui::Key::W)
                                 || i.key_down(egui::Key::ArrowUp)) as i32
@@ -2162,11 +2215,20 @@ impl App {
                                 i.key_down(egui::Key::E) as i32 - i.key_down(egui::Key::Q) as i32;
                             if f != 0 || r != 0 || u != 0 {
                                 keys_down = true;
-                                let boost = if i.modifiers.shift { if self.map_walk { 2.5 } else { 4.0 } } else { 1.0 };
-                                let speed = walk_speed * boost * i.stable_dt.min(0.1);
-                                mx = (fwd[0] * f as f32 + right[0] * r as f32) * speed;
-                                my = (fwd[1] * f as f32 + right[1] * r as f32) * speed;
-                                mz = if self.map_walk { 0.0 } else { u as f32 * speed };
+                                let boost = if i.modifiers.shift {
+                                    if self.map_walk_fly { 3.0 } else if self.map_walk { 2.5 } else { 4.0 }
+                                } else { 1.0 };
+                                let speed = move_speed * boost * i.stable_dt.min(0.1);
+                                if self.map_walk_fly {
+                                    // Free camera: W/S follows the pitched view, Q/E lifts or sinks.
+                                    mx = (-cp * cy * f as f32 + right[0] * r as f32) * speed;
+                                    my = (-cp * sy * f as f32 + right[1] * r as f32) * speed;
+                                    mz = (-sp * f as f32 + u as f32) * speed;
+                                } else {
+                                    mx = (fwd[0] * f as f32 + right[0] * r as f32) * speed;
+                                    my = (fwd[1] * f as f32 + right[1] * r as f32) * speed;
+                                    mz = if self.map_walk { 0.0 } else { u as f32 * speed };
+                                }
                             }
                         });
                     }
@@ -2175,7 +2237,10 @@ impl App {
                         if self.map_walk {
                             self.map_walk_pos[0] += mx;
                             self.map_walk_pos[1] += my;
-                            self.snap_walk_to_ground();
+                            self.map_walk_pos[2] += mz;
+                            if !self.map_walk_fly {
+                                self.snap_walk_to_ground();
+                            }
                         } else {
                             for k in 0..3 {
                                 self.cam_target[k] += [mx, my, mz][k];
@@ -2266,7 +2331,9 @@ impl App {
                     }
                 }
                 let eye = self.camera_eye();
-                let help = if self.map_walk {
+                let help = if self.map_walk_fly {
+                    "FIRST PERSON FLY | drag mouse to look | WASD along view | Q/E down/up | Shift boost"
+                } else if self.map_walk {
                     "FIRST PERSON | drag mouse to look | WASD walk | Shift run | ground-height follow"
                 } else {
                     "LMB orbit | RMB/MMB pan | wheel zoom | drag a marker to move | WASD glide | Q/E down/up | Shift boost"
@@ -2298,15 +2365,27 @@ impl App {
                         mv = [right[0] * step, right[1] * step, 0.0];
                     }
                     if ui.button("Fwd").clicked() {
-                        mv = [fwd[0] * step, fwd[1] * step, 0.0];
+                        if self.map_walk_fly {
+                            let (sp, cp) = self.cam_pitch.sin_cos();
+                            let (sy, cy) = self.cam_yaw.sin_cos();
+                            mv = [-cp * cy * step, -cp * sy * step, -sp * step];
+                        } else {
+                            mv = [fwd[0] * step, fwd[1] * step, 0.0];
+                        }
                     }
                     if ui.button("Back").clicked() {
-                        mv = [-fwd[0] * step, -fwd[1] * step, 0.0];
+                        if self.map_walk_fly {
+                            let (sp, cp) = self.cam_pitch.sin_cos();
+                            let (sy, cy) = self.cam_yaw.sin_cos();
+                            mv = [cp * cy * step, cp * sy * step, sp * step];
+                        } else {
+                            mv = [-fwd[0] * step, -fwd[1] * step, 0.0];
+                        }
                     }
-                    if ui.button("Up").clicked() && !self.map_walk {
+                    if ui.button("Up").clicked() && (!self.map_walk || self.map_walk_fly) {
                         mv[2] = step;
                     }
-                    if ui.button("Down").clicked() && !self.map_walk {
+                    if ui.button("Down").clicked() && (!self.map_walk || self.map_walk_fly) {
                         mv[2] = -step;
                     }
                     if ui
@@ -2326,7 +2405,10 @@ impl App {
                         if self.map_walk {
                             self.map_walk_pos[0] += mv[0];
                             self.map_walk_pos[1] += mv[1];
-                            self.snap_walk_to_ground();
+                            self.map_walk_pos[2] += mv[2];
+                            if !self.map_walk_fly {
+                                self.snap_walk_to_ground();
+                            }
                         } else {
                             for (k, m) in mv.iter().enumerate() {
                                 self.cam_target[k] += m;
