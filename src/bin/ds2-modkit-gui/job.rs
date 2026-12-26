@@ -24,6 +24,10 @@ pub(crate) enum Msg {
     },
     /// The background item DB finished building.
     SaveDb(Box<crate::save::SaveDb>),
+    /// A texture-tab background operation finished a unit of work.
+    Texture(Box<crate::textures::TextureEvent>),
+    /// A resource-browser background operation finished a unit of work.
+    Resource(Box<crate::resources::ResourceEvent>),
     Done,
 }
 
@@ -63,6 +67,8 @@ impl App {
 
     pub(crate) fn poll_job(&mut self) {
         let mut logs = Vec::new();
+        let mut texture_events = Vec::new();
+        let mut resource_events = Vec::new();
         let mut done = false;
         if let Some(job) = &mut self.job {
             loop {
@@ -73,6 +79,12 @@ impl App {
                     }
                     Ok(Msg::SaveDb(db)) => {
                         self.save_db = Some(*db);
+                    }
+                    Ok(Msg::Texture(event)) => {
+                        texture_events.push(*event);
+                    }
+                    Ok(Msg::Resource(event)) => {
+                        resource_events.push(*event);
                     }
                     Ok(Msg::Done) => {
                         done = true;
@@ -88,6 +100,12 @@ impl App {
         }
         for line in logs {
             self.log(line);
+        }
+        for event in texture_events {
+            self.texture_event(event);
+        }
+        for event in resource_events {
+            self.resource_event(event);
         }
         if done {
             if let Some(job) = self.job.take() {

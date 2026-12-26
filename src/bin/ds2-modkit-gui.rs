@@ -6,18 +6,26 @@ mod app;
 mod assets;
 #[path = "ds2-modkit-gui/control.rs"]
 mod control;
+#[path = "ds2-modkit-gui/home.rs"]
+mod home;
 #[path = "ds2-modkit-gui/job.rs"]
 mod job;
 #[path = "ds2-modkit-gui/map.rs"]
 mod map;
+#[path = "ds2-modkit-gui/mapdrag.rs"]
+mod mapdrag;
 #[path = "ds2-modkit-gui/mods.rs"]
 mod mods;
 #[path = "ds2-modkit-gui/render.rs"]
 mod render;
+#[path = "ds2-modkit-gui/resources.rs"]
+mod resources;
 #[path = "ds2-modkit-gui/save.rs"]
 mod save;
 #[path = "ds2-modkit-gui/status.rs"]
 mod status;
+#[path = "ds2-modkit-gui/textures.rs"]
+mod textures;
 
 use app::{App, Tab};
 use eframe::egui;
@@ -47,11 +55,14 @@ fn main() -> eframe::Result {
             app.ctrl_rx = Some(ctrl_rx);
             if let Some(tab) = arg("--tab") {
                 app.tab = match tab.to_lowercase().as_str() {
+                    "home" => Tab::Home,
                     "map" => Tab::Map,
                     "assets" => Tab::Assets,
                     "status" => Tab::Status,
                     "save" => Tab::Save,
-                    _ => Tab::Mods,
+                    "textures" => Tab::Textures,
+                    "resources" => Tab::Resources,
+                    _ => Tab::Home,
                 };
             }
             if let Some(world) = arg("--world") {

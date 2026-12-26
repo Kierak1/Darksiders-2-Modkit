@@ -13,16 +13,25 @@ impl App {
         let mut parts = line.split_whitespace();
         let cmd = parts.next().unwrap_or("").to_lowercase();
         let rest: Vec<String> = parts.map(|s| s.to_string()).collect();
+        if let Some(reply) = self.texture_control(&cmd, &rest) {
+            return reply;
+        }
+        if let Some(reply) = self.resource_control(&cmd, &rest) {
+            return reply;
+        }
         match cmd.as_str() {
             "ping" => "pong".into(),
             "quit" => std::process::exit(0),
             "tab" => {
                 let tab = rest.first().map(|s| s.to_lowercase()).unwrap_or_default();
                 self.tab = match tab.as_str() {
+                    "home" => Tab::Home,
                     "map" => Tab::Map,
                     "assets" => Tab::Assets,
                     "status" => Tab::Status,
                     "save" => Tab::Save,
+                    "textures" => Tab::Textures,
+                    "resources" => Tab::Resources,
                     "mods" => Tab::Mods,
                     _ => return format!("err: unknown tab {tab}"),
                 };
@@ -624,6 +633,12 @@ impl App {
                     return "err: no selection".into();
                 };
                 let rot = [vals[0], vals[1], vals[2]];
+                if !rot.iter().all(|v| v.is_finite()) {
+                    return "err: rotation values must be finite".into();
+                }
+                if self.map_objects.get(i).and_then(|o| o.rotation).is_none() {
+                    return format!("err: object {i} has no Rotation field");
+                }
                 self.set_rotation_edit(i, rot);
                 format!("rotation set {:.2} {:.2} {:.2}", rot[0], rot[1], rot[2])
             }

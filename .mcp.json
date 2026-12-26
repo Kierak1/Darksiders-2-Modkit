@@ -1,0 +1,31 @@
+{
+  "mcpServers": {
+    "mirli": {
+      "type": "http",
+      "url": "http://127.0.0.1:17494/mcp",
+      "description": "Local Mirli AI sound studio. Start D:\\AI Generation\\Mirli\\start-mirli.cmd first."
+    },
+    "stitch": {
+      "type": "http",
+      "url": "https://stitch.googleapis.com/mcp",
+      "headers": {
+        "X-Goog-Api-Key": "${STITCH_API_KEY}"
+      },
+      "description": "Google Stitch UI design MCP. STITCH_API_KEY is stored in DSH credentials and ~/.config/stitch/api_key.txt."
+    },
+    "graphify": {
+      "type": "stdio",
+      "command": "C:\\Users\\Bigga\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+      "args": [
+        "-m",
+        "graphify.serve",
+        "D:\\DSH\\Darksiders 2 Modkit\\graphify-out\\graph.json"
+      ],
+      "env": {
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8"
+      },
+      "description": "Graphify source-map MCP server for Darksiders 2 Modkit. Refresh from the workspace with `graphify update \"D:\\DSH\\Darksiders 2 Modkit\" --force`."
+    }
+  }
+}

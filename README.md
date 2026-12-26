@@ -5,6 +5,14 @@ installation (single-player, offline).
 
 ## Screenshots
 
+The native **Command Menu**, designed from a Google Stitch concept. Use the
+left rail, click a tool card, or press `1`–`6` to jump straight to a tool:
+
+![Command Menu](screenshots/command-menu.png)
+
+The original Stitch design: [concept screenshot](screenshots/command-menu-stitch.png)
+and [design notes](docs/stitch/README.md).
+
 The modkit GUI: scan and apply `mod.toml` mods, restore the stock backups.
 
 ![Modkit GUI](screenshots/modkit.png)
@@ -14,11 +22,27 @@ position/rotation editing.
 
 ![Map editor](screenshots/map-editor.png)
 
+The Map workspace now uses a compact icon rail and hides the global log by
+default, leaving a full-height viewport. The inspector opens in a right-hand
+column only when an object is selected. Use the `Log` checkbox to bring the log
+back; Home and the other tabs keep the full navigation rail.
+
+Dragging a map marker onto a new ground location (pending until **Save
+worlds.bin**):
+
+![Dragged map object](screenshots/map-drag-save.png)
+
+The native texture slot inspector/previewer and named resource browser:
+
+![Textures tab](screenshots/textures.png)
+
+![Resources tab](screenshots/resources.png)
+
 ## Rust toolkit
 
 Prereqs: Rust 1.9x (`cargo`). The game's `media/` folder is located
-automatically at `Game/Darksiders II Deathinitive Edition/media`, or via the
-`DS2_MEDIA` env var.
+automatically at `Game/Darksiders II Deathinitive Edition/media` or
+`game/media`, or via the `DS2_MEDIA` env var.
 
 ```sh
 cargo build --release
@@ -58,14 +82,39 @@ cargo run --release -- room-materials environments/world_z1_ld_rm00 [out.obj]  #
 
 The GUI has a **Map tab** (worlds, placed objects in a 3D view, edit
 X/Y/Z/rotation, Save worlds.bin with a `.bak`, room meshes with per-batch
-material colors via the **Materials** button) and a TCP control channel on
-`127.0.0.1:47777` (`DS2_GUI_PORT` overrides) for automation:
+material colors via the **Materials** button). **Drag any coloured marker**
+to move that object on its horizontal plane; dragging empty space still orbits
+the camera. The prop preview follows pending moves, and **Save worlds.bin**
+writes atomically, then reloads the saved positions.
+
+The **Textures tab** is a native texture workflow: pick an asset, **Scan
+textures**, choose a DDS slot, preview it (DXT1/2/3/4/5, BC4/BC5 and raw
+layouts; colour, opaque and alpha views), **Export DDS**, or **Import
+image...** from PNG/JPEG/TGA/BMP/DDS. Import bakes the image into that existing
+slot, rebuilds and verifies the OBPK, replaces the asset in its pak, and keeps
+backups. Replacements are supported for DXT1/DXT5 slots; other layouts are
+preview/export only. Transparent images are refused for DXT1 (use a DXT5 slot)
+because DXT1 cannot preserve that alpha. This edits existing texture slots,
+not new game resources.
+
+The **Resources tab** reads named OBPK member tables (both single-stream and
+chunk-per-member packs), filters by name/type and extracts the selected member
+to a folder without overwriting existing files.
+
+Large chunked packs are processed in memory: armor-sized assets can take
+several seconds and a few GB of RAM per scan/apply. Ordinary map, character and
+prop assets are much smaller. Pak rebuilds themselves stream to a temporary
+file instead of loading the whole pak into memory.
+
+The GUI has a TCP control channel on `127.0.0.1:47777` (`DS2_GUI_PORT`
+overrides) for automation:
 `powershell -File tools/gui-cmd.ps1 -Command "world z2_world"` /
 `"shot out.png"`. Commands: `tab world classes class only all list select
 move moveby rotate revert revertall save fit camera target selected props
 info log shot meshload meshclear meshtoggle meshinfo meshworld meshprops
-meshmats meshtex`. `tools/gui-screenshot.ps1` / `tools/gui-input.ps1` capture
-and click the window.
+meshmats meshtex texscan texslots texpreview texexport texapply resscan
+reslist resextract resstatus`. `tools/gui-screenshot.ps1` /
+`tools/gui-input.ps1` capture and click the window.
 
 Chunked OBPK payloads (e.g. `items/armor`) are `[u32 usize][zlib]` sequences.
 `obpk-repack --exact` keeps every chunk's compressed size (padding with empty
@@ -119,8 +168,18 @@ back into the game (see docs for the upak/manifest repack step).
 - `src/map/roommesh.rs` — room payload (`environments/world_*`) glomm batch decoder (positions/indices/UVs)
 - `src/map/propmesh.rs` — media env asset prop meshes + material colors
 - `src/map/roommat.rs` — room batch -> material binding by triangle-shape fingerprints against zone media source meshes
-- `src/bin/ds2-modkit-gui.rs` — egui desktop GUI (mods / map / assets / status) + control server
+- `src/pack/texture_edit.rs` — DDS slot inspection, image-to-DDS bake, one-slot injection, verified OBPK rebuild and safe pak replacement
+- `src/pack/obp_table.rs` — Deathinitive OBPK member table (names, type IDs, offsets, both payload variants) and safe extraction
+- `src/bin/ds2-modkit-gui.rs` — egui desktop GUI (mods / save / map / assets / textures / resources / status) + control server
+- `src/bin/ds2-modkit-gui/textures.rs`, `resources.rs`, `mapdrag.rs` — Textures/Resources tabs and viewport drag math
 - `src/cursor.rs` — shared little-endian byte reader
 - `mods/` — example mods (`example-tougher-brutes`, staged `verify-*` mods)
 - `tools/verify-in-game.ps1` — apply/restore staged in-game verification mods
 - `tools/` — earlier Python research tools (kept for reference)
+
+## Credits
+
+DDS preview decoding and the named OBPK table/extraction browser are Rust ports
+of features from [Darkstractor](https://github.com/BOTProT800/Darkstractor) by
+BOTProT800 (MIT). The Python program is not bundled or needed at runtime. See
+[the port notes and license](THIRD-PARTY-NOTICES.md).

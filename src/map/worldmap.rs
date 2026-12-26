@@ -754,6 +754,87 @@ pub fn spawn_object(
     Ok(new_path)
 }
 
+/// A numeric pose edit for one placed object.
+#[derive(Debug, Clone, Copy)]
+pub struct ObjectPoseEdit<'a> {
+    pub blob_offset: usize,
+    pub blob_size: usize,
+    pub path: &'a str,
+    pub position: [f32; 3],
+    pub rotation: Option<[f32; 3]>,
+}
+
+fn check_patched_float(
+    blob: &[u8],
+    parsed: &crate::obsp::payload::Payload,
+    path: &str,
+    want: f32,
+) -> Result<()> {
+    use crate::obsp::payload::Value;
+    let got = crate::obsp::payload::resolve_path(blob, parsed, path)
+        .ok_or_else(|| format!("{path} missing after patch"))?;
+    match got.value {
+        Value::Float(v) if v.to_bits() == want.to_bits() => Ok(()),
+        other => Err(format!("{path} did not patch to {want}: {other}").into()),
+    }
+}
+
+/// Patch finite object positions/rotations into a copy of `file`. Every target
+/// is validated before `Ok` is returned; on error the input is untouched and
+/// the caller gets no partially patched file.
+pub fn patch_object_poses(file: &[u8], edits: &[ObjectPoseEdit<'_>]) -> Result<Vec<u8>> {
+    use crate::obsp::payload::{parse_payload, patch_target, resolve_path, Value};
+    let mut out = file.to_vec();
+    for edit in edits {
+        if !edit.position.iter().all(|v| v.is_finite()) {
+            return Err(format!("{}: position is not finite", edit.path).into());
+        }
+        if let Some(rot) = edit.rotation {
+            if !rot.iter().all(|v| v.is_finite()) {
+                return Err(format!("{}: rotation is not finite", edit.path).into());
+            }
+        }
+        let end = edit
+            .blob_offset
+            .checked_add(edit.blob_size)
+            .ok_or("blob range overflow")?;
+        let mut blob = out
+            .get(edit.blob_offset..end)
+            .ok_or("blob range out of bounds")?
+            .to_vec();
+        let parsed = parse_payload(&blob)?;
+
+        let mut writes: Vec<(&str, [f32; 3])> = vec![("Position", edit.position)];
+        if let Some(rot) = edit.rotation {
+            writes.push(("Rotation", rot));
+        }
+        for (field, values) in &writes {
+            for (k, value) in values.iter().enumerate() {
+                let path = format!("{}.{field}[{k}]", edit.path);
+                let target = resolve_path(&blob, &parsed, &path)
+                    .ok_or_else(|| format!("{path} not found"))?;
+                if !matches!(&target.value, Value::Float(_)) {
+                    return Err(format!("{path} is not a float").into());
+                }
+                patch_target(&mut blob, &target, &value.to_string())?;
+            }
+        }
+        let check = parse_payload(&blob)?;
+        for (field, values) in &writes {
+            for (k, value) in values.iter().enumerate() {
+                check_patched_float(
+                    &blob,
+                    &check,
+                    &format!("{}.{field}[{k}]", edit.path),
+                    *value,
+                )?;
+            }
+        }
+        out[edit.blob_offset..end].copy_from_slice(&blob);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -811,11 +892,15 @@ mod tests {
     }
 
     fn obj_bytes(pos: [f32; 3]) -> Vec<u8> {
+        obj_bytes_pose(pos, None)
+    }
+
+    fn obj_bytes_pose(pos: [f32; 3], rot: Option<[f32; 3]>) -> Vec<u8> {
         let mut v = vec![0x07u8];
         v.extend_from_slice(&0u32.to_le_bytes());
         v.push(1);
         v.extend(name_ref("spawnpoint"));
-        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&(1 + u32::from(rot.is_some())).to_le_bytes());
         v.extend(name_ref("Position"));
         v.push(0x0B);
         v.extend_from_slice(&3u32.to_le_bytes());
@@ -823,10 +908,24 @@ mod tests {
             v.push(0x03);
             v.extend_from_slice(&c.to_le_bytes());
         }
+        if let Some(rot) = rot {
+            v.extend(name_ref("Rotation"));
+            v.push(0x0B);
+            v.extend_from_slice(&3u32.to_le_bytes());
+            for c in rot {
+                v.push(0x03);
+                v.extend_from_slice(&c.to_le_bytes());
+            }
+        }
         v
     }
 
     fn bod_blob(objs: &[[f32; 3]]) -> Vec<u8> {
+        let objs: Vec<Vec<u8>> = objs.iter().map(|p| obj_bytes(*p)).collect();
+        bod_blob_raw(&objs)
+    }
+
+    fn bod_blob_raw(objs: &[Vec<u8>]) -> Vec<u8> {
         let mut v = b"BOD\xFD".to_vec();
         v.extend_from_slice(&[4, 0, 1, 0]);
         v.extend_from_slice(&4u32.to_le_bytes());
@@ -845,7 +944,7 @@ mod tests {
         v.extend_from_slice(&(objs.len() as u32).to_le_bytes());
         v.push(0);
         for o in objs {
-            v.extend(obj_bytes(*o));
+            v.extend_from_slice(o);
         }
         v
     }
@@ -919,6 +1018,81 @@ mod tests {
         assert_eq!(
             file, after_delete,
             "spawn+delete must round-trip byte-identical"
+        );
+    }
+
+    #[test]
+    fn pose_patch_roundtrips_position_and_rotation() {
+        let file = worlds_file(
+            &["w"],
+            &[bod_blob_raw(&[obj_bytes_pose(
+                [1.0, 2.0, 3.0],
+                Some([0.0, 90.0, 0.0]),
+            )])],
+        );
+        let w = &parse_worlds(&file).unwrap()[0];
+        let (boff, bsize) = w.pairs2[0];
+        let edited = patch_object_poses(
+            &file,
+            &[ObjectPoseEdit {
+                blob_offset: boff as usize,
+                blob_size: bsize as usize,
+                path: "Root.Objects[0]",
+                position: [4.5, -6.25, 7.125],
+                rotation: Some([10.0, 20.5, -30.0]),
+            }],
+        )
+        .unwrap();
+        let w2 = &parse_worlds(&edited).unwrap()[0];
+        let obj = &collect_objects(&edited, w2).unwrap()[0];
+        assert_eq!(obj.position, [4.5, -6.25, 7.125]);
+        assert_eq!(obj.rotation, Some([10.0, 20.5, -30.0]));
+        assert_eq!(edited.len(), file.len());
+    }
+
+    #[test]
+    fn pose_patch_rejects_nonfinite_and_unsupported_rotation() {
+        let first = bod_blob_raw(&[obj_bytes_pose([1.0, 2.0, 3.0], Some([0.0, 90.0, 0.0]))]);
+        let second = bod_blob(&[[7.0, 8.0, 9.0]]);
+        let file = worlds_file(&["w0", "w1"], &[first, second]);
+        let worlds = parse_worlds(&file).unwrap();
+        let (o0, s0) = worlds[0].pairs2[0];
+        let (o1, s1) = worlds[1].pairs2[0];
+        let valid = ObjectPoseEdit {
+            blob_offset: o0 as usize,
+            blob_size: s0 as usize,
+            path: "Root.Objects[0]",
+            position: [4.0, 5.0, 6.0],
+            rotation: None,
+        };
+        let err = patch_object_poses(
+            &file,
+            &[ObjectPoseEdit {
+                position: [f32::NAN, 5.0, 6.0],
+                ..valid
+            }],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not finite"), "{err}");
+
+        let err = patch_object_poses(
+            &file,
+            &[
+                valid,
+                ObjectPoseEdit {
+                    blob_offset: o1 as usize,
+                    blob_size: s1 as usize,
+                    path: "Root.Objects[0]",
+                    position: [10.0, 11.0, 12.0],
+                    rotation: Some([1.0, 2.0, 3.0]),
+                },
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Rotation[0]"), "{err}");
+        assert_eq!(
+            collect_objects(&file, &worlds[0]).unwrap()[0].position,
+            [1.0, 2.0, 3.0]
         );
     }
 }

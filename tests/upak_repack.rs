@@ -165,3 +165,77 @@ fn replace_reports_progress() {
         "last event should reach total"
     );
 }
+
+#[test]
+fn streaming_rebuild_grows_across_copy_chunks_with_exact_bytes_and_backups() {
+    let dir = std::env::temp_dir().join("ds2_upak_repack_test_stream_grow");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    const CHUNK: usize = 1 << 20;
+    let a: Vec<u8> = (0..CHUNK + 257)
+        .map(|i| ((i * 31 + 7) % 251) as u8)
+        .collect();
+    let b: Vec<u8> = (0..4096).map(|i| (i % 239) as u8).collect();
+    let c: Vec<u8> = (0..CHUNK + 19)
+        .map(|i| ((i * 17 + 3) % 247) as u8)
+        .collect();
+    let mut pak = Vec::new();
+    pak.extend_from_slice(&a);
+    pak.extend_from_slice(&b);
+    pak.extend_from_slice(&c);
+    let b_offset = a.len() as u64;
+    let c_offset = (a.len() + b.len()) as u64;
+    let manifest_bytes = build_manifest(&[("a", 0), ("b", b_offset), ("c", c_offset)]);
+    std::fs::write(dir.join("manifest.bin"), &manifest_bytes).unwrap();
+    std::fs::write(dir.join("test.upak"), &pak).unwrap();
+    let m = manifest::parse(&manifest_bytes).unwrap();
+    let idx_b = m.find_index("b").unwrap();
+    let new_b: Vec<u8> = (0..10_000).map(|i| ((i * 7 + 11) % 253) as u8).collect();
+    let mut mb = manifest_bytes.clone();
+    let mut events = Vec::new();
+    let results = upak::replace_assets_with_progress(
+        &dir,
+        &m,
+        &mut mb,
+        &[(idx_b, new_b.clone())],
+        &mut |label, done, total| events.push((label.to_string(), done, total)),
+    )
+    .unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].in_place);
+    assert_eq!(results[0].shifted_entries, 1);
+    assert_eq!(
+        results[0].replaced,
+        vec![("b".to_string(), b.len() as u64, new_b.len() as u64)]
+    );
+    assert_eq!(results[0].backup_pak, dir.join("test.upak.bak"));
+    assert_eq!(std::fs::read(results[0].backup_pak.as_path()).unwrap(), pak);
+    assert_eq!(
+        std::fs::read(dir.join("manifest.bin.bak")).unwrap(),
+        manifest_bytes
+    );
+    assert!(!dir.join("test.upak.new").exists());
+    assert!(!dir.join("test.upak.old").exists());
+
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&a);
+    expected.extend_from_slice(&new_b);
+    expected.extend_from_slice(&c);
+    assert_eq!(std::fs::read(dir.join("test.upak")).unwrap(), expected);
+    let m2 = manifest::parse(&std::fs::read(dir.join("manifest.bin")).unwrap()).unwrap();
+    let a2 = m2.find("a").unwrap();
+    let b2 = m2.find("b").unwrap();
+    let c2 = m2.find("c").unwrap();
+    assert_eq!(a2.offset, 0);
+    assert_eq!(b2.offset, b_offset);
+    assert_eq!(c2.offset, (a.len() + new_b.len()) as u64);
+    assert_eq!(upak::carve(&dir, &m2, a2).unwrap(), a);
+    assert_eq!(upak::carve(&dir, &m2, b2).unwrap(), new_b);
+    assert_eq!(upak::carve(&dir, &m2, c2).unwrap(), c);
+    assert!(events
+        .iter()
+        .all(|(label, _, total)| label == "test" && *total == pak.len() as u64));
+    assert!(events.windows(2).all(|pair| pair[0].1 <= pair[1].1));
+    assert_eq!(events.last().unwrap().1, pak.len() as u64);
+    let _ = std::fs::remove_dir_all(&dir);
+}

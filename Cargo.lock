@@ -389,6 +389,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "flate2",
+ "image",
  "rfd",
  "serde",
  "thiserror 2.0.21",
@@ -844,6 +845,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

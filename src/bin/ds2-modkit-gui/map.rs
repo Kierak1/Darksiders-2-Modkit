@@ -10,6 +10,7 @@ use ds2_modkit::obsp::payload as obsp_payload;
 use ds2_modkit::pack::{dds, manifest, obpk, upak};
 
 use crate::app::App;
+use crate::mapdrag;
 use crate::render;
 
 /// One decoded maps room: full payload name, mesh, material keys, material
@@ -59,30 +60,104 @@ pub(crate) struct PropLayer {
     pub(crate) tri_tex: Vec<u32>,
     pub(crate) center: [f32; 3],
     pub(crate) radius: f32,
+    /// Index into `App.map_objects` (cleared whenever that list is reloaded).
+    pub(crate) object: usize,
+    local_verts: Vec<[f32; 3]>,
+    tri_indices: Vec<[usize; 3]>,
+    color: [u8; 3],
+    /// Normalized material key, kept so texture invalidation can rebind this
+    /// layer without rescanning the zone assets.
+    tex_key: String,
+    applied_pos: [f32; 3],
+    applied_rot: [f32; 3],
 }
 
 impl PropLayer {
-    fn new(tris: Vec<([[f32; 3]; 3], [u8; 3])>) -> Self {
+    fn new(
+        object: usize,
+        mesh: &propmesh::PropMesh,
+        rot: [f32; 3],
+        pos: [f32; 3],
+        tex_key: String,
+        tex_id: u32,
+    ) -> Self {
+        let mesh_uvs = (mesh.uvs.len() >= mesh.positions.len()).then_some(&mesh.uvs);
+        let mut tri_indices = Vec::with_capacity(mesh.indices.len() / 3);
+        let mut tri_uv = Vec::with_capacity(mesh.indices.len() / 3);
+        for t in mesh.indices.as_chunks::<3>().0 {
+            let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            if a < mesh.positions.len() && b < mesh.positions.len() && c < mesh.positions.len() {
+                tri_indices.push([a, b, c]);
+                tri_uv.push(mesh_uvs.map(|uv| [uv[a], uv[b], uv[c]]));
+            }
+        }
+        let mut layer = Self {
+            tris: Vec::with_capacity(tri_indices.len()),
+            tri_uv,
+            tri_tex: vec![tex_id; tri_indices.len()],
+            center: [0.0; 3],
+            radius: 0.0,
+            object,
+            local_verts: mesh.positions.clone(),
+            tri_indices,
+            color: mesh.color,
+            tex_key,
+            applied_pos: pos,
+            applied_rot: rot,
+        };
+        layer.recompute(rot, pos);
+        layer
+    }
+
+    fn recompute(&mut self, rot: [f32; 3], pos: [f32; 3]) {
+        let world = propmesh::transform(&self.local_verts, rot, pos);
+        self.tris.clear();
+        self.tris.reserve_exact(self.tri_indices.len());
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for (p, _) in &tris {
+        for idx in &self.tri_indices {
+            let p = [world[idx[0]], world[idx[1]], world[idx[2]]];
             for v in p {
                 for k in 0..3 {
                     lo[k] = lo[k].min(v[k]);
                     hi[k] = hi[k].max(v[k]);
                 }
             }
+            self.tris.push((p, self.color));
         }
-        let center = [0, 1, 2].map(|k| (lo[k] + hi[k]) * 0.5);
-        let radius = (0..3)
-            .map(|k| (hi[k] - center[k]).abs())
-            .fold(0.0f32, f32::max);
-        Self {
-            tris,
-            tri_uv: Vec::new(),
-            tri_tex: Vec::new(),
-            center,
-            radius,
+        if self.tris.is_empty() {
+            self.center = [0.0; 3];
+            self.radius = 0.0;
+        } else {
+            self.center = [0, 1, 2].map(|k| (lo[k] + hi[k]) * 0.5);
+            self.radius = (0..3)
+                .map(|k| (hi[k] - self.center[k]).abs())
+                .fold(0.0f32, f32::max);
         }
+        self.applied_pos = pos;
+        self.applied_rot = rot;
+    }
+
+    /// Move already-decoded geometry to its object's current pending pose.
+    pub(crate) fn apply_pose(&mut self, rot: [f32; 3], pos: [f32; 3]) -> bool {
+        let same = self
+            .applied_pos
+            .iter()
+            .zip(pos)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+            && self
+                .applied_rot
+                .iter()
+                .zip(rot)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+        if !same {
+            self.recompute(rot, pos);
+        }
+        !same
+    }
+
+    fn apply_textures(&mut self, by_name: &HashMap<String, u32>) {
+        let id = by_name.get(&self.tex_key).copied().unwrap_or(u32::MAX);
+        self.tri_tex = vec![id; self.tris.len()];
     }
 }
 
@@ -184,10 +259,29 @@ impl App {
         }
     }
 
+    fn set_map_object_list(&mut self, objects: Vec<worldmap::PlacedObject>) {
+        self.map_objects = objects;
+        self.map_classes.clear();
+        let mut hist: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for o in &self.map_objects {
+            *hist.entry(o.class.as_str()).or_default() += 1;
+        }
+        let mut list: Vec<(String, usize)> =
+            hist.into_iter().map(|(c, n)| (c.to_string(), n)).collect();
+        list.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        self.map_classes = list;
+    }
+
     pub(crate) fn load_map_objects(&mut self, idx: usize) {
         self.map_objects.clear();
         self.map_selected = None;
+        self.props_for = None;
+        self.selected_props.clear();
         self.map_edits.clear();
+        self.map_drag = None;
+        // Preview layers index into map_objects; indices change on reload.
+        self.map_props.clear();
+        self.map_room_cam = None;
         let Ok(data) = std::fs::read(self.media.join("worlds.bin")) else {
             self.log("map: worlds.bin not found");
             return;
@@ -212,17 +306,7 @@ impl App {
                     let span = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f32, f32::max);
                     self.cam_dist = span.max(2000.0) * 1.2;
                 }
-                self.map_objects = objects;
-                self.map_classes.clear();
-                let mut hist: std::collections::HashMap<&str, usize> =
-                    std::collections::HashMap::new();
-                for o in &self.map_objects {
-                    *hist.entry(o.class.as_str()).or_default() += 1;
-                }
-                let mut list: Vec<(String, usize)> =
-                    hist.into_iter().map(|(c, n)| (c.to_string(), n)).collect();
-                list.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-                self.map_classes = list;
+                self.set_map_object_list(objects);
                 self.map_class_on.clear();
             }
             Err(e) => self.log(format!("map: {e}")),
@@ -285,6 +369,7 @@ impl App {
     pub(crate) fn set_position_edit(&mut self, i: usize, pos: [f32; 3]) {
         let rot = self.map_edits.get(&i).and_then(|e| e.rot);
         self.map_edits.insert(i, MapEdit { pos, rot });
+        self.refresh_prop_previews_for(i);
     }
 
     pub(crate) fn set_rotation_edit(&mut self, i: usize, rot: [f32; 3]) {
@@ -296,72 +381,122 @@ impl App {
                 rot: Some(rot),
             },
         );
+        self.refresh_prop_previews_for(i);
+    }
+
+    fn refresh_prop_previews_for(&mut self, i: usize) {
+        let Some(o) = self.map_objects.get(i) else {
+            return;
+        };
+        let edit = self.map_edits.get(&i);
+        let pos = edit.map(|e| e.pos).unwrap_or(o.position);
+        let rot = edit.and_then(|e| e.rot).or(o.rotation).unwrap_or([0.0; 3]);
+        let mut changed = false;
+        for layer in &mut self.map_props {
+            if layer.object == i {
+                changed |= layer.apply_pose(rot, pos);
+            }
+        }
+        if changed {
+            self.map_room_cam = None;
+        }
+    }
+
+    /// Re-pose every decoded prop from its object and pending edit. Called once
+    /// per Map frame so direct map_edits mutations (revert/revertall) also show.
+    fn sync_prop_previews(&mut self) {
+        let mut changed = false;
+        for layer in &mut self.map_props {
+            let Some(o) = self.map_objects.get(layer.object) else {
+                continue;
+            };
+            let edit = self.map_edits.get(&layer.object);
+            let pos = edit.map(|e| e.pos).unwrap_or(o.position);
+            let rot = edit.and_then(|e| e.rot).or(o.rotation).unwrap_or([0.0; 3]);
+            changed |= layer.apply_pose(rot, pos);
+        }
+        if changed {
+            self.map_room_cam = None;
+        }
+    }
+
+    fn begin_map_drag(&mut self, rect: egui::Rect, press: egui::Pos2, pointer: egui::Pos2) {
+        let Some(i) = self.nearest_map_marker(rect, press) else {
+            return;
+        };
+        let start = self.object_position(i);
+        let center = rect.center();
+        let Some(press_hit) = self.map_camera().plane_hit_z(
+            [press.x, press.y],
+            [center.x, center.y],
+            rect.height(),
+            start[2],
+        ) else {
+            return;
+        };
+        self.map_drag = Some(mapdrag::MapDrag::begin(i, start, press_hit));
+        self.map_selected = Some(i);
+        self.move_map_drag(rect, pointer);
+    }
+
+    fn move_map_drag(&mut self, rect: egui::Rect, pointer: egui::Pos2) {
+        let Some(drag) = self.map_drag.clone() else {
+            return;
+        };
+        if drag.object >= self.map_objects.len() {
+            self.map_drag = None;
+            return;
+        }
+        let center = rect.center();
+        let Some(hit) = self.map_camera().plane_hit_z(
+            [pointer.x, pointer.y],
+            [center.x, center.y],
+            rect.height(),
+            drag.plane_z,
+        ) else {
+            return;
+        };
+        let pos = drag.position(hit);
+        self.map_selected = Some(drag.object);
+        self.set_position_edit(drag.object, pos);
     }
 
     /// Patch the pending position edits into a copy of worlds.bin.
     pub(crate) fn save_map(&mut self) -> String {
         let path = self.media.join("worlds.bin");
-        let Ok(mut data) = std::fs::read(&path) else {
+        let Ok(data) = std::fs::read(&path) else {
             self.log("map: worlds.bin not found");
             return "err: worlds.bin not found".into();
         };
-        let mut patched = 0usize;
-        let mut failed = 0usize;
-        let mut by_blob: std::collections::HashMap<(usize, usize), Vec<usize>> =
-            std::collections::HashMap::new();
-        for &i in self.map_edits.keys() {
-            let o = &self.map_objects[i];
-            by_blob
-                .entry((o.blob_offset, o.blob_size))
-                .or_default()
-                .push(i);
+        if self.map_edits.is_empty() {
+            return "saved worlds.bin patched 0 failed 0".into();
         }
-        for ((boff, bsize), ids) in by_blob {
-            let Some(mut blob) = data.get(boff..boff + bsize).map(|b| b.to_vec()) else {
-                failed += ids.len();
-                continue;
+        let mut order: Vec<usize> = self.map_edits.keys().copied().collect();
+        order.sort_unstable();
+        let mut pose_edits = Vec::with_capacity(order.len());
+        for i in order {
+            let (Some(o), Some(edit)) = (self.map_objects.get(i), self.map_edits.get(&i)) else {
+                let msg = format!("edit refers to missing object {i}");
+                self.log(format!("map: save failed: {msg}"));
+                return format!("err: {msg}");
             };
-            let Ok(parsed) = obsp_payload::parse_payload(&blob) else {
-                failed += ids.len();
-                continue;
-            };
-            for i in ids {
-                let o = &self.map_objects[i];
-                let pos = self.map_edits[&i].pos;
-                let mut ok = true;
-                for (k, pk) in pos.iter().enumerate() {
-                    let p = format!("{}.Position[{k}]", o.path);
-                    let Some(target) = obsp_payload::resolve_path(&blob, &parsed, &p) else {
-                        ok = false;
-                        break;
-                    };
-                    if obsp_payload::patch_target(&mut blob, &target, &format!("{}", pk)).is_err() {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    patched += 1;
-                } else {
-                    failed += 1;
-                }
-                if let Some(rot) = self.map_edits[&i].rot {
-                    if o.rotation.is_some() {
-                        for (k, r) in rot.iter().enumerate() {
-                            let p = format!("{}.Rotation[{k}]", o.path);
-                            if let Some(target) = obsp_payload::resolve_path(&blob, &parsed, &p) {
-                                let _ = obsp_payload::patch_target(
-                                    &mut blob,
-                                    &target,
-                                    &format!("{}", r),
-                                );
-                            }
-                        }
-                    }
-                }
+            pose_edits.push(worldmap::ObjectPoseEdit {
+                blob_offset: o.blob_offset,
+                blob_size: o.blob_size,
+                path: &o.path,
+                position: edit.pos,
+                rotation: edit.rot,
+            });
+        }
+        let patched = pose_edits.len();
+        let data = match worldmap::patch_object_poses(&data, &pose_edits) {
+            Ok(data) => data,
+            Err(e) => {
+                let msg = format!("save validation failed: {e}");
+                self.log(format!("map: {msg}"));
+                return format!("err: {msg}");
             }
-            data[boff..boff + bsize].copy_from_slice(&blob);
-        }
+        };
         let bak = self.media.join("worlds.bin.bak");
         if !bak.exists() {
             if let Err(e) = std::fs::copy(&path, &bak) {
@@ -369,20 +504,51 @@ impl App {
                 return format!("err: backup failed: {e}");
             }
         }
-        match std::fs::write(&path, &data) {
-            Ok(()) => {
-                self.log(format!(
-                    "map: saved worlds.bin ({patched} objects patched, {failed} failed); backup at {}",
-                    bak.display()
-                ));
-                self.map_edits.clear();
-                format!("saved worlds.bin patched {patched} failed {failed}")
-            }
-            Err(e) => {
-                self.log(format!("map: save failed: {e}"));
-                format!("err: save failed: {e}")
-            }
+        if let Err(e) = write_worlds_atomic(&path, &data) {
+            self.log(format!("map: save failed: {e}"));
+            return format!("err: save failed: {e}");
         }
+
+        let selected_key = self
+            .map_selected
+            .and_then(|i| self.map_objects.get(i))
+            .map(|o| (o.blob_offset, o.blob_size, o.class.clone(), o.path.clone()));
+        let world_idx = self.map_world;
+        self.map_edits.clear();
+        self.map_drag = None;
+        self.log(format!(
+            "map: saved worlds.bin ({patched} objects patched, 0 failed); backup at {}",
+            bak.display()
+        ));
+
+        // Reload the saved file (not the candidate) so every later move and
+        // inspector snapshot uses what is actually on disk.
+        let reloaded = std::fs::read(&path).ok().and_then(|file| {
+            let worlds = worldmap::parse_worlds(&file).ok()?;
+            let w = worlds.get(world_idx?)?;
+            worldmap::collect_objects(&file, w).ok()
+        });
+        if let Some(objects) = reloaded {
+            self.set_map_object_list(objects);
+            self.map_selected = selected_key.and_then(|(off, size, class, path)| {
+                self.map_objects.iter().position(|o| {
+                    o.blob_offset == off
+                        && o.blob_size == size
+                        && o.class == class
+                        && o.path == path
+                })
+            });
+            self.props_for = None;
+            self.refresh_selected_props();
+            self.props_for = self.map_selected;
+            self.sync_prop_previews();
+        } else {
+            self.map_selected = None;
+            self.props_for = None;
+            self.selected_props.clear();
+            self.log("map: saved, but objects could not be reloaded from disk");
+        }
+        format!("saved worlds.bin patched {patched} failed 0")
     }
 
     /// Spawn a clone of the selected object at `pos`, or delete the selected
@@ -423,7 +589,7 @@ impl App {
                 return format!("err: backup failed: {e}");
             }
         }
-        if let Err(e) = std::fs::write(&path_file, &data) {
+        if let Err(e) = write_worlds_atomic(&path_file, &data) {
             self.log(format!("map: write failed: {e}"));
             return format!("err: write failed: {e}");
         }
@@ -718,6 +884,15 @@ impl App {
                 self.log(format!("map: {msg}"));
                 self.fit_view();
             }
+            // If textures were invalidated while workers were busy, reload now
+            // that they can no longer clobber the table.
+            if !self.map_mat_defs.is_empty() && self.map_tex_by_name.is_empty() {
+                let msg = self.load_room_textures();
+                self.log(format!("map: {msg}"));
+                for layer in &mut self.map_props {
+                    layer.apply_textures(&self.map_tex_by_name);
+                }
+            }
             self.map_room_cam = None;
         } else {
             self.map_room_rx = Some(rx);
@@ -821,6 +996,30 @@ impl App {
             self.map_tex_by_name.len()
         );
         self.map_tex_status.clone()
+    }
+
+    /// Drop cached texture indexes/images/bindings after a texture asset was
+    /// rewritten; reload now when no room workers are still appending textures.
+    pub(crate) fn invalidate_map_textures(&mut self) {
+        self.map_tex_loader = texmap::TextureLoader::default();
+        self.map_textures.clear();
+        self.map_tex_by_name.clear();
+        for room in &mut self.map_rooms {
+            room.tri_tex.fill(u32::MAX);
+        }
+        for layer in &mut self.map_props {
+            layer.tri_tex.fill(u32::MAX);
+        }
+        self.map_room_cam = None;
+        self.map_tex_status = "textures invalidated".into();
+        if !self.map_mat_defs.is_empty() && self.map_room_loading == 0 {
+            let msg = self.load_room_textures();
+            self.log(format!("map: {msg}"));
+        }
+        for layer in &mut self.map_props {
+            layer.apply_textures(&self.map_tex_by_name);
+        }
+        self.map_room_cam = None;
     }
 
     /// Load every room now (control-channel path) and report.
@@ -1010,11 +1209,11 @@ impl App {
         let mut tris = 0usize;
         let mut textured = 0usize;
         let mut uvs = 0usize;
-        for obj in &self.map_objects {
-            if obj.class != "StaticObject" {
+        for obj_idx in 0..self.map_objects.len() {
+            if self.map_objects[obj_idx].class != "StaticObject" {
                 continue;
             }
-            let lower = obj.name.to_lowercase();
+            let lower = self.map_objects[obj_idx].name.to_lowercase();
             let mesh = decoded.iter().find(|p| {
                 let rec = p.name.to_lowercase();
                 rec.starts_with(&lower) || {
@@ -1029,33 +1228,27 @@ impl App {
                 }
             });
             let Some(mesh) = mesh else { continue };
-            let rot = obj.rotation.unwrap_or([0.0; 3]);
-            let world_pos = propmesh::transform(&mesh.positions, rot, obj.position);
+            let obj = &self.map_objects[obj_idx];
+            let edit = self.map_edits.get(&obj_idx);
+            let pos = edit.map(|e| e.pos).unwrap_or(obj.position);
+            let rot = edit
+                .and_then(|e| e.rot)
+                .or(obj.rotation)
+                .unwrap_or([0.0; 3]);
+            let tex_key = roommat::material_key(&mesh.name);
             let tex_id = self
                 .map_tex_by_name
-                .get(&roommat::material_key(&mesh.name))
+                .get(&tex_key)
                 .copied()
                 .unwrap_or(u32::MAX);
-            let mesh_uvs = (mesh.uvs.len() >= mesh.positions.len()).then_some(&mesh.uvs);
-            let mut layer_tris = Vec::with_capacity(mesh.indices.len() / 3);
-            let mut tri_uv = Vec::with_capacity(mesh.indices.len() / 3);
-            for t in mesh.indices.as_chunks::<3>().0 {
-                let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
-                if a < world_pos.len() && b < world_pos.len() && c < world_pos.len() {
-                    layer_tris.push(([world_pos[a], world_pos[b], world_pos[c]], mesh.color));
-                    tri_uv.push(mesh_uvs.map(|uv| [uv[a], uv[b], uv[c]]));
-                }
-            }
-            if !layer_tris.is_empty() {
+            let layer = PropLayer::new(obj_idx, mesh, rot, pos, tex_key, tex_id);
+            if !layer.tris.is_empty() {
                 placed += 1;
-                tris += layer_tris.len();
+                tris += layer.tris.len();
                 if tex_id != u32::MAX {
-                    textured += layer_tris.len();
+                    textured += layer.tris.len();
                 }
-                uvs += tri_uv.iter().filter(|u| u.is_some()).count();
-                let mut layer = PropLayer::new(layer_tris);
-                layer.tri_uv = tri_uv;
-                layer.tri_tex = vec![tex_id; layer.tris.len()];
+                uvs += layer.tri_uv.iter().filter(|u| u.is_some()).count();
                 self.map_props.push(layer);
             }
         }
@@ -1093,35 +1286,52 @@ impl App {
 
     /// Project a world point to screen with the current orbit camera.
     fn project(&self, p: [f32; 3], rect: egui::Rect) -> Option<(egui::Pos2, f32)> {
-        let d = [
-            p[0] - self.cam_target[0],
-            p[1] - self.cam_target[1],
-            p[2] - self.cam_target[2],
-        ];
-        let (sy, cy) = self.cam_yaw.sin_cos();
-        let (sp, cp) = self.cam_pitch.sin_cos();
-        // camera direction (target -> camera)
-        let dir = [cp * cy, cp * sy, sp];
-        // right = normalize(cross(dir, up_z)); up = cross(right, dir)
-        let mut right = [-dir[1], dir[0], 0.0];
-        let rl = (right[0] * right[0] + right[1] * right[1]).sqrt().max(1e-6);
-        right = [right[0] / rl, right[1] / rl, 0.0];
-        let up = [
-            right[1] * dir[2] - right[2] * dir[1],
-            right[2] * dir[0] - right[0] * dir[2],
-            right[0] * dir[1] - right[1] * dir[0],
-        ];
-        let vx = d[0] * right[0] + d[1] * right[1] + d[2] * right[2];
-        let vy = d[0] * up[0] + d[1] * up[1] + d[2] * up[2];
-        let vz = d[0] * dir[0] + d[1] * dir[1] + d[2] * dir[2] - self.cam_dist;
-        let depth = -vz; // distance in front of the camera
-        if depth < 10.0 {
-            return None;
+        let center = rect.center();
+        let (screen, depth) = self
+            .map_camera()
+            .project(p, [center.x, center.y], rect.height())?;
+        Some((egui::pos2(screen[0], screen[1]), depth))
+    }
+
+    fn map_camera(&self) -> mapdrag::MapCamera {
+        mapdrag::MapCamera {
+            yaw: self.cam_yaw,
+            pitch: self.cam_pitch,
+            dist: self.cam_dist,
+            target: self.cam_target,
         }
-        let focal = rect.height() * 0.9;
-        let sx = rect.center().x + vx * focal / depth;
-        let sy_ = rect.center().y - vy * focal / depth;
-        Some((egui::pos2(sx, sy_), depth))
+    }
+
+    /// Screen-space pick using the same enabled classes and dense-world marker
+    /// cap as drawing.
+    fn nearest_map_marker(&self, rect: egui::Rect, at: egui::Pos2) -> Option<usize> {
+        let max_dots = if self.map_objects.len() > 20_000 {
+            5000
+        } else {
+            15000
+        };
+        let mut nearest: Option<(f32, usize)> = None;
+        let mut drawn = 0usize;
+        for (i, o) in self.map_objects.iter().enumerate() {
+            if !self.class_enabled(&o.class) {
+                continue;
+            }
+            let Some((sp, depth)) = self.project(self.object_position(i), rect) else {
+                continue;
+            };
+            if !rect.contains(sp) || depth > self.cam_dist * 12.0 {
+                continue;
+            }
+            drawn += 1;
+            let d = (at - sp).length();
+            if d < 8.0 && nearest.is_none_or(|(nd, _)| d < nd) {
+                nearest = Some((d, i));
+            }
+            if drawn >= max_dots {
+                break;
+            }
+        }
+        nearest.map(|(_, i)| i)
     }
 
     pub(crate) fn fit_view(&mut self) {
@@ -1168,6 +1378,7 @@ impl App {
     }
 
     pub(crate) fn map_ui(&mut self, ui: &mut egui::Ui) {
+        self.sync_prop_previews();
         let mut load_world: Option<usize> = None;
         ui.horizontal(|ui| {
             ui.label(format!("{} worlds", self.map_world_names.len()));
@@ -1218,6 +1429,8 @@ impl App {
             {
                 self.save_map();
             }
+            ui.checkbox(&mut self.map_show_log, "Log")
+                .on_hover_text("show the global log below the map");
         });
         if let Some(i) = load_world {
             self.map_world = Some(i);
@@ -1338,14 +1551,15 @@ impl App {
             ));
         });
 
+        let total_h = ui.available_height().max(360.0);
+        let show_inspector = self.map_selected.is_some();
+        let inspector_w = 312.0;
         ui.horizontal(|ui| {
             // left column: class toggles + object list
-            let total_h = ui.available_height();
-            let view_h = (total_h - 175.0).max(260.0);
-            let list_h = (view_h - 40.0).max(160.0);
+            let list_h = (total_h - 170.0).max(160.0);
             ui.vertical(|ui| {
-                ui.set_min_width(340.0);
-                ui.set_max_width(430.0);
+                ui.set_min_width(260.0);
+                ui.set_max_width(300.0);
                 ui.strong("Classes");
                 ui.allocate_ui(egui::vec2(ui.available_width(), 130.0), |ui| {
                     egui::ScrollArea::vertical()
@@ -1410,8 +1624,14 @@ impl App {
                     });
             });
             ui.separator();
-            // right: viewport + inspector
-            ui.vertical(|ui| {
+            // centre: viewport gets all remaining height, inspector moves right.
+            let reserve = if show_inspector { inspector_w + 12.0 } else { 0.0 };
+            let centre_w = (ui.available_width() - reserve).max(360.0);
+            let view_h = (total_h - 38.0).max(300.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(centre_w, total_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
                 let (rect, response) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), view_h),
                     egui::Sense::click_and_drag(),
@@ -1515,83 +1735,111 @@ impl App {
                 if let Some((o, _)) = self.project(self.cam_target, rect) {
                     painter.circle_stroke(o, 7.0, egui::Stroke::new(1.0, egui::Color32::from_gray(90)));
                 }
-                // interactions: LMB orbit, RMB/MMB pan, WASD/QE fly, shift fast
-                let drag = response.drag_delta();
-                let mut cam_input = false;
-                if response.dragged_by(egui::PointerButton::Primary) {
-                    self.cam_yaw -= drag.x * 0.006;
-                    // Continuous orbit: past a pole, flip yaw so the user can
-                    // keep rotating instead of hitting a hard clamp.
-                    let mut p = self.cam_pitch + drag.y * 0.006;
-                    if p > std::f32::consts::FRAC_PI_2 {
-                        p = std::f32::consts::PI - p;
-                        self.cam_yaw += std::f32::consts::PI;
-                    } else if p < -std::f32::consts::FRAC_PI_2 {
-                        p = -std::f32::consts::PI - p;
-                        self.cam_yaw += std::f32::consts::PI;
-                    }
-                    self.cam_pitch = p.clamp(-1.55, 1.55);
-                    cam_input = true;
-                }
-                if response.dragged_by(egui::PointerButton::Secondary)
-                    || response.dragged_by(egui::PointerButton::Middle)
+                // A primary drag that starts on a marker moves that object;
+                // empty-space drags still orbit.
+                let was_map_dragging = self.map_drag.is_some();
+                if self.map_drag.is_none() && response.drag_started_by(egui::PointerButton::Primary)
                 {
-                    let k = self.cam_dist * 0.0016;
+                    let press =
+                        ui.input(|i| i.pointer.press_origin()).or(response.interact_pointer_pos());
+                    let pointer =
+                        ui.input(|i| i.pointer.interact_pos()).or(response.interact_pointer_pos());
+                    if let (Some(press), Some(pointer)) = (press, pointer) {
+                        self.begin_map_drag(rect, press, pointer);
+                    }
+                }
+                if self.map_drag.is_some() {
+                    let (down, pointer, cancel) = ui.input(|i| {
+                        (
+                            i.pointer.primary_down(),
+                            i.pointer.interact_pos(),
+                            i.key_pressed(egui::Key::Escape),
+                        )
+                    });
+                    if cancel || !down {
+                        self.map_drag = None;
+                    } else if let Some(pointer) = pointer {
+                        self.move_map_drag(rect, pointer);
+                    }
+                }
+                let allow_camera = self.map_drag.is_none() && !was_map_dragging;
+                let mut cam_input = false;
+                if allow_camera {
+                    // LMB orbit, RMB/MMB pan, WASD/QE fly, shift fast
+                    let drag = response.drag_delta();
+                    if response.dragged_by(egui::PointerButton::Primary) {
+                        self.cam_yaw -= drag.x * 0.006;
+                        // Continuous orbit: past a pole, flip yaw so the user can
+                        // keep rotating instead of hitting a hard clamp.
+                        let mut p = self.cam_pitch + drag.y * 0.006;
+                        if p > std::f32::consts::FRAC_PI_2 {
+                            p = std::f32::consts::PI - p;
+                            self.cam_yaw += std::f32::consts::PI;
+                        } else if p < -std::f32::consts::FRAC_PI_2 {
+                            p = -std::f32::consts::PI - p;
+                            self.cam_yaw += std::f32::consts::PI;
+                        }
+                        self.cam_pitch = p.clamp(-1.55, 1.55);
+                        cam_input = true;
+                    }
+                    if response.dragged_by(egui::PointerButton::Secondary)
+                        || response.dragged_by(egui::PointerButton::Middle)
+                    {
+                        let k = self.cam_dist * 0.0016;
+                        let (sy, cy) = self.cam_yaw.sin_cos();
+                        let (sp, cp) = self.cam_pitch.sin_cos();
+                        let dir = [cp * cy, cp * sy, sp];
+                        let mut right = [-dir[1], dir[0], 0.0];
+                        let rl = (right[0] * right[0] + right[1] * right[1]).sqrt().max(1e-6);
+                        right = [right[0] / rl, right[1] / rl, 0.0];
+                        let up = [
+                            right[1] * dir[2] - right[2] * dir[1],
+                            right[2] * dir[0] - right[0] * dir[2],
+                            right[0] * dir[1] - right[1] * dir[0],
+                        ];
+                        for kk in 0..3 {
+                            self.cam_target[kk] -= right[kk] * drag.x * k;
+                            self.cam_target[kk] += up[kk] * drag.y * k;
+                        }
+                        cam_input = true;
+                    }
+                    // Keyboard fly: W/S forward-back, A/D strafe, Q/E down-up,
+                    // shift for 8x speed. Movement is horizontal except Q/E.
                     let (sy, cy) = self.cam_yaw.sin_cos();
-                    let (sp, cp) = self.cam_pitch.sin_cos();
-                    let dir = [cp * cy, cp * sy, sp];
-                    let mut right = [-dir[1], dir[0], 0.0];
-                    let rl = (right[0] * right[0] + right[1] * right[1]).sqrt().max(1e-6);
-                    right = [right[0] / rl, right[1] / rl, 0.0];
-                    let up = [
-                        right[1] * dir[2] - right[2] * dir[1],
-                        right[2] * dir[0] - right[0] * dir[2],
-                        right[0] * dir[1] - right[1] * dir[0],
-                    ];
-                    for kk in 0..3 {
-                        self.cam_target[kk] -= right[kk] * drag.x * k;
-                        self.cam_target[kk] += up[kk] * drag.y * k;
+                    let (fwd, right) = ([cy, sy, 0.0], [-sy, cy, 0.0]);
+                    let (mut mx, mut my, mut mz) = (0.0f32, 0.0f32, 0.0f32);
+                    ui.ctx().input(|i| {
+                        let f = (i.key_down(egui::Key::W) || i.key_down(egui::Key::ArrowUp)) as i32
+                            - (i.key_down(egui::Key::S) || i.key_down(egui::Key::ArrowDown)) as i32;
+                        let r = (i.key_down(egui::Key::D) || i.key_down(egui::Key::ArrowRight)) as i32
+                            - (i.key_down(egui::Key::A) || i.key_down(egui::Key::ArrowLeft)) as i32;
+                        let u = i.key_down(egui::Key::E) as i32 - i.key_down(egui::Key::Q) as i32;
+                        if f != 0 || r != 0 || u != 0 {
+                            let fast = i.modifiers.shift;
+                            let speed = if fast { 8000.0 } else { 1000.0 } * i.stable_dt.min(0.1);
+                            mx = (fwd[0] * f as f32 + right[0] * r as f32) * speed;
+                            my = (fwd[1] * f as f32 + right[1] * r as f32) * speed;
+                            mz = u as f32 * speed;
+                        }
+                    });
+                    if mx != 0.0 || my != 0.0 || mz != 0.0 {
+                        for k in 0..3 {
+                            self.cam_target[k] += [mx, my, mz][k];
+                        }
+                        cam_input = true;
                     }
-                    cam_input = true;
-                }
-                // Keyboard fly: W/S forward-back, A/D strafe, Q/E down-up,
-                // shift for 8x speed. Movement is horizontal except Q/E.
-                let (sy, cy) = self.cam_yaw.sin_cos();
-                let (fwd, right) = ([cy, sy, 0.0], [-sy, cy, 0.0]);
-                let (mut mx, mut my, mut mz) = (0.0f32, 0.0f32, 0.0f32);
-                ui.ctx().input(|i| {
-                    let f = (i.key_down(egui::Key::W) || i.key_down(egui::Key::ArrowUp)) as i32
-                        - (i.key_down(egui::Key::S) || i.key_down(egui::Key::ArrowDown)) as i32;
-                    let r = (i.key_down(egui::Key::D) || i.key_down(egui::Key::ArrowRight)) as i32
-                        - (i.key_down(egui::Key::A) || i.key_down(egui::Key::ArrowLeft)) as i32;
-                    let u = i.key_down(egui::Key::E) as i32 - i.key_down(egui::Key::Q) as i32;
-                    if f != 0 || r != 0 || u != 0 {
-                        let fast = i.modifiers.shift;
-                        let speed = if fast { 8000.0 } else { 1000.0 } * i.stable_dt.min(0.1);
-                        mx = (fwd[0] * f as f32 + right[0] * r as f32) * speed;
-                        my = (fwd[1] * f as f32 + right[1] * r as f32) * speed;
-                        mz = u as f32 * speed;
+                    if response.hovered() && wheel != 0.0 {
+                        // One step per scroll event, exponential so a notch changes
+                        // the distance by a fixed percentage at any scale.
+                        let factor = (1.0 - wheel * 0.0015).clamp(0.5, 2.0);
+                        self.cam_dist = (self.cam_dist * factor).clamp(1.0, 500_000.0);
+                        cam_input = true;
                     }
-                });
-                if mx != 0.0 || my != 0.0 || mz != 0.0 {
-                    for k in 0..3 {
-                        self.cam_target[k] += [mx, my, mz][k];
-                    }
-                    cam_input = true;
-                }
-                if response.hovered() && wheel != 0.0 {
-                    // One step per scroll event, exponential so a notch changes
-                    // the distance by a fixed percentage at any scale.
-                    let factor = (1.0 - wheel * 0.0015).clamp(0.5, 2.0);
-                    self.cam_dist = (self.cam_dist * factor).clamp(1.0, 500_000.0);
-                    cam_input = true;
                 }
                 if cam_input {
                     self.map_interact_until =
                         Some(Instant::now() + Duration::from_millis(250));
                 }
-                let mut nearest: Option<(f32, usize)> = None;
-                let click_pos = response.interact_pointer_pos();
                 let mut drawn = 0usize;
                 // Egui tessellates every marker each frame; cap the marker
                 // count for huge worlds so the frame stays cheap.
@@ -1623,18 +1871,15 @@ impl App {
                     let r = if selected { 6.0 } else { 3.0 };
                     painter.circle_filled(sp, r, color);
                     drawn += 1;
-                    if let Some(click) = click_pos {
-                        let d = (click - sp).length();
-                        if d < 8.0 && nearest.map(|(nd, _)| d < nd).unwrap_or(true) {
-                            nearest = Some((d, i));
-                        }
-                    }
                     if drawn >= max_dots {
                         break;
                     }
                 }
                 if response.clicked() {
-                    if let Some((_, i)) = nearest {
+                    if let Some(i) = response
+                        .interact_pointer_pos()
+                        .and_then(|pos| self.nearest_map_marker(rect, pos))
+                    {
                         self.map_selected = Some(i);
                     }
                 }
@@ -1657,7 +1902,7 @@ impl App {
                     rect.left_top() + egui::vec2(8.0, 6.0),
                     egui::Align2::LEFT_TOP,
                     format!(
-                        "{drawn} drawn | LMB orbit | RMB/MMB pan | scroll zoom | WASD move | Q/E down/up | Shift fast\n\
+                        "{drawn} drawn | LMB orbit | drag a marker to move | RMB/MMB pan | scroll zoom | WASD move | Q/E down/up | Shift fast\n\
                          eye ({:.0}, {:.0}, {:.0})  ->  target ({:.0}, {:.0}, {:.0})   yaw {:.2} pitch {:.2} dist {:.0}",
                         eye[0], eye[1], eye[2],
                         self.cam_target[0], self.cam_target[1], self.cam_target[2],
@@ -1708,102 +1953,119 @@ impl App {
                             Some(Instant::now() + Duration::from_millis(250));
                     }
                 });
-
-                if let Some(i) = self.map_selected {
-                    let o = &self.map_objects[i];
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.strong(format!("{} [{}]", o.name, o.class));
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                        ui.painter().circle_filled(rect.center(), 5.0, class_color(&o.class));
-                    });
-                    ui.monospace(format!(
-                        "{}  blob {:#X}..{:#X}",
-                        o.path,
-                        o.blob_offset,
-                        o.blob_offset + o.blob_size
-                    ));
-                    if let Some(rot) = o.rotation {
-                        ui.monospace(format!(
-                            "rotation ({:.2}, {:.2}, {:.2})",
-                            rot[0], rot[1], rot[2]
-                        ));
-                    }
-                    let mut pos = self.object_position(i);
-                    let mut changed = false;
-                    ui.horizontal(|ui| {
-                        for k in 0..3 {
-                            ui.label(["X", "Y", "Z"][k]);
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut pos[k]).speed(10.0))
-                                .changed();
-                        }
-                    });
-                    if changed {
-                        self.set_position_edit(i, pos);
-                    }
-                    if let Some(mut rot) = self.object_rotation(i) {
-                        let mut rchanged = false;
-                        ui.horizontal(|ui| {
-                            ui.label("rot");
-                            for r in &mut rot {
-                                rchanged |= ui
-                                    .add(
-                                        egui::DragValue::new(r)
-                                            .speed(0.5)
-                                            .suffix(" deg"),
-                                    )
-                                    .changed();
-                            }
-                        });
-                        if rchanged {
-                            self.set_rotation_edit(i, rot);
-                        }
-                    }
-                    if !self.selected_props.is_empty() {
-                        ui.add_space(2.0);
+                },
+            );
+            if show_inspector {
+                ui.separator();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(inspector_w, total_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
                         egui::ScrollArea::vertical()
-                            .id_salt("selprops")
-                            .max_height(150.0)
+                            .id_salt("map_inspector_scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                for (k, v) in &self.selected_props {
-                                    ui.monospace(format!("{k} = {v}"));
-                                }
+                                ui.set_min_width(inspector_w - 12.0);
+                                self.map_inspector(ui);
                             });
-                    }
-                    ui.horizontal(|ui| {
-                        let mut op: Option<Option<[f32; 3]>> = None;
-                        if ui
-                            .button("Spawn clone")
-                            .on_hover_text("clone at the view centre")
-                            .clicked()
-                        {
-                            op = Some(Some(self.cam_target));
-                        }
-                        if ui
-                            .button("Delete")
-                            .on_hover_text("remove this object from worlds.bin")
-                            .clicked()
-                        {
-                            op = Some(None);
-                        }
-                        if let Some(op) = op {
-                            self.map_struct_edit(op);
-                        }
-                        if self.map_edits.contains_key(&i) {
-                            if ui.button("revert").clicked() {
-                                self.map_edits.remove(&i);
-                            }
-                            if ui.button("focus").clicked() {
-                                self.cam_target = pos;
-                            }
-                        }
-                    });
+                    },
+                );
+            }
+        });
+    }
+
+    fn map_inspector(&mut self, ui: &mut egui::Ui) {
+        let Some(i) = self.map_selected else {
+            ui.strong("Inspector");
+            ui.label("Select an object in the list or viewport to edit its position and rotation.");
+            return;
+        };
+        let o = &self.map_objects[i];
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.strong(format!("{} [{}]", o.name, o.class));
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter()
+                .circle_filled(rect.center(), 5.0, class_color(&o.class));
+        });
+        ui.monospace(format!(
+            "{}  blob {:#X}..{:#X}",
+            o.path,
+            o.blob_offset,
+            o.blob_offset + o.blob_size
+        ));
+        if let Some(rot) = o.rotation {
+            ui.monospace(format!(
+                "rotation ({:.2}, {:.2}, {:.2})",
+                rot[0], rot[1], rot[2]
+            ));
+        }
+        let mut pos = self.object_position(i);
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            for k in 0..3 {
+                ui.label(["X", "Y", "Z"][k]);
+                changed |= ui
+                    .add(egui::DragValue::new(&mut pos[k]).speed(10.0))
+                    .changed();
+            }
+        });
+        if changed {
+            self.set_position_edit(i, pos);
+        }
+        if let Some(mut rot) = self.object_rotation(i) {
+            let mut rchanged = false;
+            ui.horizontal(|ui| {
+                ui.label("rot");
+                for r in &mut rot {
+                    rchanged |= ui
+                        .add(egui::DragValue::new(r).speed(0.5).suffix(" deg"))
+                        .changed();
                 }
             });
+            if rchanged {
+                self.set_rotation_edit(i, rot);
+            }
+        }
+        if !self.selected_props.is_empty() {
+            ui.add_space(2.0);
+            egui::ScrollArea::vertical()
+                .id_salt("selprops")
+                .max_height(260.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for (k, v) in &self.selected_props {
+                        ui.monospace(format!("{k} = {v}"));
+                    }
+                });
+        }
+        ui.horizontal(|ui| {
+            let mut op: Option<Option<[f32; 3]>> = None;
+            if ui
+                .button("Spawn clone")
+                .on_hover_text("clone at the view centre")
+                .clicked()
+            {
+                op = Some(Some(self.cam_target));
+            }
+            if ui
+                .button("Delete")
+                .on_hover_text("remove this object from worlds.bin")
+                .clicked()
+            {
+                op = Some(None);
+            }
+            if let Some(op) = op {
+                self.map_struct_edit(op);
+            }
+            if self.map_edits.contains_key(&i) {
+                if ui.button("revert").clicked() {
+                    self.map_edits.remove(&i);
+                }
+                if ui.button("focus").clicked() {
+                    self.cam_target = pos;
+                }
+            }
         });
     }
 
@@ -1829,6 +2091,21 @@ impl App {
             None => "selected none".into(),
         }
     }
+}
+
+/// Replace worlds.bin through a sibling temp so a failed write keeps the old
+/// file intact. The one-time `.bak` stays the pre-first-write baseline.
+fn write_worlds_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    let tmp = path.with_file_name(format!("worlds.bin.tmp.{}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, data) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("writing temp: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("replacing worlds.bin: {e}"));
+    }
+    Ok(())
 }
 
 /// Carve + decompress one asset payload (thread-safe).
@@ -1895,4 +2172,79 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
         ((g + m) * 255.0) as u8,
         ((b + m) * 255.0) as u8,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_mesh() -> propmesh::PropMesh {
+        propmesh::PropMesh {
+            name: "test_material".into(),
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            indices: vec![0, 1, 2],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            color: [1, 2, 3],
+        }
+    }
+
+    #[test]
+    fn prop_layer_follows_pose_and_rebinds_texture() {
+        let mesh = test_mesh();
+        let mut layer = PropLayer::new(
+            5,
+            &mesh,
+            [0.0, 0.0, 0.0],
+            [10.0, 20.0, 30.0],
+            "test_material".into(),
+            7,
+        );
+        assert_eq!(layer.object, 5);
+        assert_eq!(layer.tri_tex, vec![7]);
+        assert_eq!(
+            layer.tris[0],
+            (
+                [[10.0, 20.0, 30.0], [11.0, 20.0, 30.0], [10.0, 21.0, 30.0]],
+                [1, 2, 3]
+            )
+        );
+
+        assert!(layer.apply_pose([0.0, 0.0, 90.0], [100.0, 200.0, 30.0]));
+        let (p, _) = layer.tris[0];
+        assert!((p[0][0] - 100.0).abs() < 1e-4 && (p[0][1] - 200.0).abs() < 1e-4);
+        assert!((p[1][0] - 100.0).abs() < 1e-4 && (p[1][1] - 201.0).abs() < 1e-4);
+        assert!((p[2][0] - 99.0).abs() < 1e-4 && (p[2][1] - 200.0).abs() < 1e-4);
+        assert!(layer.tri_uv[0].is_some());
+        assert!(!layer.apply_pose([0.0, 0.0, 90.0], [100.0, 200.0, 30.0]));
+
+        let mut by_name = HashMap::new();
+        by_name.insert("test_material".to_string(), 9);
+        layer.apply_textures(&by_name);
+        assert_eq!(layer.tri_tex, vec![9]);
+        by_name.clear();
+        layer.apply_textures(&by_name);
+        assert_eq!(layer.tri_tex, vec![u32::MAX]);
+    }
+
+    #[test]
+    fn atomic_world_write_replaces_existing_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!("ds2_modkit_map_write_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("worlds.bin");
+        std::fs::write(&path, b"old").unwrap();
+        write_worlds_atomic(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("worlds.bin.tmp.")
+            })
+            .collect();
+        assert!(leftovers.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

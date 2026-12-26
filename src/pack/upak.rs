@@ -1,7 +1,7 @@
 use crate::pack::manifest::{FileEntry, Manifest};
 use crate::Result;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub fn package_name<'a>(manifest: &'a Manifest, entry: &FileEntry) -> Result<&'a str> {
@@ -181,12 +181,14 @@ pub fn replace_assets_with_progress(
             replaced_info.push((entry.name.clone(), old_size, bytes.len() as u64));
         }
 
-        let total_delta: i64 = replaced_info
-            .iter()
-            .map(|(_, old, new)| *new as i64 - *old as i64)
-            .sum();
-
-        if total_delta == 0 {
+        let in_place = items.iter().all(|(index, bytes)| {
+            bytes.len() as u64 == entry_size(manifest, upak_len, &manifest.files[*index])
+        });
+        if in_place {
+            let backup_pak = pak_path.with_extension("upak.bak");
+            if !backup_pak.exists() {
+                std::fs::copy(&pak_path, &backup_pak)?;
+            }
             let total_bytes: u64 = items.iter().map(|(_, bytes)| bytes.len() as u64).sum();
             progress(&package, 0, total_bytes);
             let mut file = std::fs::OpenOptions::new().write(true).open(&pak_path)?;
@@ -199,7 +201,7 @@ pub fn replace_assets_with_progress(
                 package,
                 replaced: replaced_info,
                 shifted_entries: 0,
-                backup_pak: pak_path.with_extension("upak.bak"),
+                backup_pak,
                 backup_manifest: None,
                 in_place: true,
             });
@@ -221,84 +223,95 @@ pub fn replace_assets_with_progress(
             std::fs::copy(&pak_path, &backup_pak)?;
         }
 
-        let mut src = File::open(&pak_path)?;
-        let mut out: Vec<u8> = Vec::with_capacity(upak_len as usize);
-        copy_range(
-            &mut src,
-            &mut out,
-            first_offset,
-            0,
-            upak_len,
-            &package,
-            progress,
-        )?;
+        let tmp_path = pak_path.with_extension("upak.new");
+        let old_path = pak_path.with_extension("upak.old");
+        let write_result = (|| -> Result<usize> {
+            let mut src = File::open(&pak_path)?;
+            let mut out = BufWriter::new(File::create(&tmp_path)?);
+            let mut copy_buf = vec![0u8; COPY_CHUNK];
+            copy_range(
+                &mut src,
+                &mut out,
+                &mut copy_buf,
+                first_offset,
+                0,
+                upak_len,
+                &package,
+                progress,
+            )?;
 
-        let replacements_by_index: BTreeMap<usize, &[u8]> =
-            items.iter().map(|(i, b)| (*i, *b)).collect();
+            let replacements_by_index: BTreeMap<usize, &[u8]> =
+                items.iter().map(|(i, b)| (*i, *b)).collect();
 
-        let width = if manifest.version >= 13 { 8usize } else { 4 };
-        let mut cursor = first_offset;
-        let mut cum: i64 = 0;
-        let mut shifted = 0usize;
-        for index in entries.iter().skip(first_pos) {
-            let entry = &manifest.files[*index];
-            if entry.offset > cursor {
+            let width = if manifest.version >= 13 { 8usize } else { 4 };
+            let mut cursor = first_offset;
+            let mut cum: i64 = 0;
+            let mut shifted = 0usize;
+            for index in entries.iter().skip(first_pos) {
+                let entry = &manifest.files[*index];
+                if entry.offset > cursor {
+                    src.seek(SeekFrom::Start(cursor))?;
+                    copy_range(
+                        &mut src,
+                        &mut out,
+                        &mut copy_buf,
+                        entry.offset - cursor,
+                        cursor,
+                        upak_len,
+                        &package,
+                        progress,
+                    )?;
+                }
+                let old_size = entry_size(manifest, upak_len, entry);
+                let new_offset = (entry.offset as i64 + cum) as u64;
+                if new_offset != entry.offset {
+                    let bytes: Vec<u8> = if width == 8 {
+                        new_offset.to_le_bytes().to_vec()
+                    } else {
+                        (new_offset as u32).to_le_bytes().to_vec()
+                    };
+                    manifest_bytes
+                        .get_mut(entry.offset_ptr..entry.offset_ptr + width)
+                        .ok_or("manifest offset field out of range")?
+                        .copy_from_slice(&bytes);
+                    shifted += 1;
+                }
+                match replacements_by_index.get(index) {
+                    Some(bytes) => {
+                        out.write_all(bytes)?;
+                        cum += bytes.len() as i64 - old_size as i64;
+                    }
+                    None => {
+                        src.seek(SeekFrom::Start(entry.offset))?;
+                        copy_exact(&mut src, &mut out, &mut copy_buf, old_size)?;
+                    }
+                }
+                cursor = entry.offset + old_size;
+                progress(&package, cursor.min(upak_len), upak_len);
+            }
+            if cursor < upak_len {
                 src.seek(SeekFrom::Start(cursor))?;
                 copy_range(
                     &mut src,
                     &mut out,
-                    entry.offset - cursor,
+                    &mut copy_buf,
+                    upak_len - cursor,
                     cursor,
                     upak_len,
                     &package,
                     progress,
                 )?;
             }
-            let old_size = entry_size(manifest, upak_len, entry);
-            let new_offset = (entry.offset as i64 + cum) as u64;
-            if new_offset != entry.offset {
-                let bytes: Vec<u8> = if width == 8 {
-                    new_offset.to_le_bytes().to_vec()
-                } else {
-                    (new_offset as u32).to_le_bytes().to_vec()
-                };
-                manifest_bytes
-                    .get_mut(entry.offset_ptr..entry.offset_ptr + width)
-                    .ok_or("manifest offset field out of range")?
-                    .copy_from_slice(&bytes);
-                shifted += 1;
+            out.flush()?;
+            Ok(shifted)
+        })();
+        let shifted = match write_result {
+            Ok(shifted) => shifted,
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(error);
             }
-            match replacements_by_index.get(index) {
-                Some(bytes) => {
-                    out.extend_from_slice(bytes);
-                    cum += bytes.len() as i64 - old_size as i64;
-                }
-                None => {
-                    src.seek(SeekFrom::Start(entry.offset))?;
-                    let mut buf = vec![0u8; old_size as usize];
-                    src.read_exact(&mut buf)?;
-                    out.extend_from_slice(&buf);
-                }
-            }
-            cursor = entry.offset + old_size;
-            progress(&package, cursor.min(upak_len), upak_len);
-        }
-        if cursor < upak_len {
-            src.seek(SeekFrom::Start(cursor))?;
-            copy_range(
-                &mut src,
-                &mut out,
-                upak_len - cursor,
-                cursor,
-                upak_len,
-                &package,
-                progress,
-            )?;
-        }
-
-        let tmp_path = pak_path.with_extension("upak.new");
-        let old_path = pak_path.with_extension("upak.old");
-        std::fs::write(&tmp_path, &out)?;
+        };
         std::fs::rename(&pak_path, &old_path)?;
         std::fs::rename(&tmp_path, &pak_path)?;
         std::fs::remove_file(&old_path)?;
@@ -324,22 +337,37 @@ pub fn replace_assets_with_progress(
 
 const COPY_CHUNK: usize = 1 << 20;
 
-#[allow(clippy::too_many_arguments)]
-fn copy_range(
+fn copy_exact<W: Write + ?Sized>(
     src: &mut File,
-    out: &mut Vec<u8>,
+    out: &mut W,
+    buf: &mut [u8],
+    len: u64,
+) -> Result<()> {
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = remaining.min(buf.len() as u64) as usize;
+        src.read_exact(&mut buf[..n])?;
+        out.write_all(&buf[..n])?;
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_range<W: Write + ?Sized>(
+    src: &mut File,
+    out: &mut W,
+    buf: &mut [u8],
     len: u64,
     base: u64,
     total: u64,
     label: &str,
     progress: &mut dyn FnMut(&str, u64, u64),
 ) -> Result<()> {
-    let mut buf = vec![0u8; COPY_CHUNK];
     let mut done = 0u64;
     while done < len {
-        let n = (len - done).min(COPY_CHUNK as u64) as usize;
-        src.read_exact(&mut buf[..n])?;
-        out.extend_from_slice(&buf[..n]);
+        let n = (len - done).min(buf.len() as u64) as usize;
+        copy_exact(src, out, buf, n as u64)?;
         done += n as u64;
         progress(label, base + done, total);
     }

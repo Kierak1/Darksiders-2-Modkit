@@ -10,14 +10,20 @@ use ds2_modkit::map::{propmesh, roommat, texmap, worldmap};
 
 use crate::job::{Action, Job};
 use crate::map::{DecodedRoom, MapEdit, MapRoomCam, PropLayer, RoomLayer};
-use crate::{assets, mods, render, save, status};
+use crate::mapdrag::MapDrag;
+use crate::resources::ResourceUi;
+use crate::textures::TextureUi;
+use crate::{assets, home, mods, render, save, status};
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub(crate) enum Tab {
+    Home,
     Mods,
     Save,
     Map,
     Assets,
+    Textures,
+    Resources,
     Status,
 }
 
@@ -31,6 +37,7 @@ pub(crate) struct App {
     pub(crate) media: PathBuf,
     pub(crate) media_input: String,
     pub(crate) tab: Tab,
+    pub(crate) theme_set: bool,
     pub(crate) mods: Vec<PathBuf>,
     pub(crate) selected_mod: Option<usize>,
     pub(crate) assets: Vec<AssetRow>,
@@ -47,6 +54,7 @@ pub(crate) struct App {
     pub(crate) map_class_on: std::collections::HashMap<String, bool>,
     pub(crate) map_selected: Option<usize>,
     pub(crate) map_edits: std::collections::HashMap<usize, MapEdit>,
+    pub(crate) map_drag: Option<MapDrag>,
     pub(crate) cam_yaw: f32,
     pub(crate) cam_pitch: f32,
     pub(crate) cam_dist: f32,
@@ -83,6 +91,7 @@ pub(crate) struct App {
     /// scroll events so the full-res pass runs once, when input stops).
     pub(crate) map_interact_until: Option<Instant>,
     pub(crate) map_show_meshes: bool,
+    pub(crate) map_show_log: bool,
     pub(crate) map_tex_override: Option<(String, Arc<texmap::TexImage>)>,
     /// Material name (roommat key) -> diffuse binding, merged over rooms.
     pub(crate) map_mat_defs: HashMap<String, propmesh::MaterialTex>,
@@ -91,6 +100,10 @@ pub(crate) struct App {
     pub(crate) map_tex_by_name: HashMap<String, u32>,
     pub(crate) map_tex_loader: texmap::TextureLoader,
     pub(crate) map_tex_status: String,
+    // textures tab
+    pub(crate) textures: TextureUi,
+    // internal resource browser
+    pub(crate) resources: ResourceUi,
     // save tab
     pub(crate) save_path: String,
     pub(crate) save_file: Option<dsave::Save>,
@@ -141,11 +154,13 @@ fn detect_media() -> PathBuf {
     let game = Path::new("Game")
         .join("Darksiders II Deathinitive Edition")
         .join("media");
+    let local_game = Path::new("game").join("media");
     let cwd = std::env::current_dir().unwrap_or_default();
-    let mut candidates = vec![cwd.join(&game)];
+    let mut candidates = vec![cwd.join(&game), cwd.join(&local_game)];
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors().skip(1).take(5) {
             candidates.push(ancestor.join(&game));
+            candidates.push(ancestor.join(&local_game));
         }
     }
     candidates
@@ -180,7 +195,8 @@ impl App {
         let mut app = Self {
             media_input: media.display().to_string(),
             media,
-            tab: Tab::Mods,
+            tab: Tab::Home,
+            theme_set: false,
             mods: Vec::new(),
             selected_mod: None,
             assets: Vec::new(),
@@ -196,6 +212,7 @@ impl App {
             map_class_on: std::collections::HashMap::new(),
             map_selected: None,
             map_edits: std::collections::HashMap::new(),
+            map_drag: None,
             cam_yaw: 0.6,
             cam_pitch: 0.5,
             cam_dist: 12000.0,
@@ -220,12 +237,15 @@ impl App {
             map_room_low: false,
             map_interact_until: None,
             map_show_meshes: true,
+            map_show_log: false,
             map_tex_override: None,
             map_mat_defs: HashMap::new(),
             map_textures: Vec::new(),
             map_tex_by_name: HashMap::new(),
             map_tex_loader: texmap::TextureLoader::default(),
             map_tex_status: String::new(),
+            textures: TextureUi::default(),
+            resources: ResourceUi::default(),
             save_path: default_save_path(),
             save_file: None,
             save_original: None,
@@ -277,6 +297,13 @@ impl App {
     }
 
     pub(crate) fn root(&self) -> PathBuf {
+        if let Some(workspace) = self
+            .media
+            .ancestors()
+            .find(|dir| dir.join("Cargo.toml").is_file() && dir.join("mods").is_dir())
+        {
+            return workspace.to_path_buf();
+        }
         self.media
             .ancestors()
             .nth(3)
@@ -292,6 +319,10 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.ctx = Some(ui.ctx().clone());
+        if !self.theme_set {
+            home::install_theme(ui.ctx());
+            self.theme_set = true;
+        }
         // an in-app screenshot requested via the control channel
         if let Some(path) = self.shot_path.clone() {
             let image = ui.ctx().input(|i| {
@@ -329,11 +360,14 @@ impl eframe::App for App {
         let mut action = Action::None;
 
         egui::Panel::top("top").show(ui, |ui| {
-            ui.add_space(4.0);
+            ui.add_space(3.0);
             ui.horizontal(|ui| {
-                ui.heading("Darksiders 2 Modkit");
-                ui.separator();
-                ui.label("media:");
+                ui.label(
+                    egui::RichText::new("MEDIA")
+                        .color(egui::Color32::from_rgb(115, 215, 232))
+                        .monospace()
+                        .size(11.0),
+                );
                 ui.add(egui::TextEdit::singleline(&mut self.media_input).desired_width(430.0));
                 if ui.add_enabled(idle, egui::Button::new("Browse")).clicked() {
                     action = Action::BrowseMedia;
@@ -341,18 +375,8 @@ impl eframe::App for App {
                 if ui.add_enabled(idle, egui::Button::new("Reload")).clicked() {
                     action = Action::RefreshAll;
                 }
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Mods, "Mods");
-                ui.selectable_value(&mut self.tab, Tab::Save, "Save");
-                ui.selectable_value(&mut self.tab, Tab::Map, "Map");
-                ui.selectable_value(&mut self.tab, Tab::Assets, "Assets");
-                ui.selectable_value(&mut self.tab, Tab::Status, "Status");
-            });
-            if let Some(job) = &self.job {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                if let Some(job) = &self.job {
+                    ui.separator();
                     ui.add(egui::Spinner::new());
                     ui.label(&job.label);
                     match &job.progress {
@@ -360,36 +384,60 @@ impl eframe::App for App {
                             let fraction = *done as f32 / *total as f32;
                             ui.add(
                                 egui::ProgressBar::new(fraction)
-                                    .desired_width(260.0)
+                                    .desired_width(220.0)
                                     .text(format!("{label} {:.0}%", fraction * 100.0)),
                             );
                         }
                         _ => {
-                            ui.label("working...");
+                            ui.label(format!("{}s", job.started.elapsed().as_secs()));
                         }
                     }
-                    ui.label(format!("{}s", job.started.elapsed().as_secs()));
-                });
-            }
-            ui.add_space(4.0);
+                }
+            });
+            ui.add_space(3.0);
         });
 
-        egui::Panel::bottom("log")
-            .resizable(true)
-            .default_size(150.0)
+        let map_focus = self.tab == Tab::Map;
+        let (rail_width, rail_margin) = if map_focus { (62.0, 8) } else { (208.0, 12) };
+        let rail_frame = egui::Frame::new()
+            .fill(home::RAIL)
+            .inner_margin(egui::Margin::symmetric(rail_margin, 10));
+        egui::Panel::left("nav_rail")
+            .exact_size(rail_width)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(rail_frame)
             .show(ui, |ui| {
-                ui.label("Log");
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for line in &self.log {
-                            ui.monospace(line);
-                        }
-                    });
+                if map_focus {
+                    home::compact_nav_rail(self, ui);
+                } else {
+                    home::nav_rail(self, ui);
+                }
             });
 
+        if !map_focus || self.map_show_log {
+            egui::Panel::bottom("log")
+                .resizable(true)
+                .default_size(150.0)
+                .show(ui, |ui| {
+                    ui.label("Log");
+                    egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for line in &self.log {
+                                ui.monospace(line);
+                            }
+                        });
+                });
+        }
+
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
+            Tab::Home => {
+                if let Some(a) = home::draw(self, ui) {
+                    action = a;
+                }
+            }
             Tab::Save => {
                 self.draw_save_tab(ui);
             }
@@ -406,6 +454,8 @@ impl eframe::App for App {
                     action = a;
                 }
             }
+            Tab::Textures => self.texture_ui(ui, idle),
+            Tab::Resources => self.resource_ui(ui, idle),
             Tab::Status => {
                 if let Some(a) = status::draw(self, ui, idle) {
                     action = a;

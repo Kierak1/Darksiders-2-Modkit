@@ -15,21 +15,53 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
 
-fn dds_info(stock: &[u8]) -> Result<DdsInfo> {
+fn target_format_inner(stock: &[u8]) -> std::result::Result<&'static str, String> {
     if stock.len() < 128 || &stock[0..4] != b"DDS " {
         return Err("not a DDS".into());
     }
+    if u32_at(stock, 80) & 0x4 == 0 {
+        return Err("uncompressed or malformed DDS target (only DXT1/DXT5)".into());
+    }
+    match &stock[84..88] {
+        b"DXT1" => Ok("DXT1"),
+        b"DXT5" => Ok("DXT5"),
+        b"DXT3" => Err("DXT3 target is not supported for baking (only DXT1/DXT5)".into()),
+        b"DX10" => Err("DX10 target is not supported for baking (only DXT1/DXT5)".into()),
+        other => Err(format!(
+            "unsupported bake target {:?} (only DXT1/DXT5)",
+            String::from_utf8_lossy(other)
+        )),
+    }
+}
+
+/// The stock format a [`bake`] can write: only DXT1 and DXT5 are supported.
+pub fn target_format(stock: &[u8]) -> Result<&'static str> {
+    target_format_inner(stock).map_err(Into::into)
+}
+
+/// Target width and height after validating the stock DDS as bakeable.
+pub fn target_dimensions(stock: &[u8]) -> Result<(usize, usize)> {
+    let info = dds_info(stock)?;
+    Ok((info.width, info.height))
+}
+
+fn dds_info(stock: &[u8]) -> Result<DdsInfo> {
+    let fourcc = target_format_inner(stock)?;
     let height = u32_at(stock, 12) as usize;
     let width = u32_at(stock, 16) as usize;
     let mips = (u32_at(stock, 28) as usize).max(1);
-    let fourcc = &stock[84..88];
-    let header_len = if fourcc == b"DX10" { 148 } else { 128 };
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return Err("bad DDS target dimensions".into());
+    }
+    if mips > usize::BITS as usize - width.max(height).leading_zeros() as usize {
+        return Err("DDS target mip count exceeds its dimensions".into());
+    }
     Ok(DdsInfo {
-        header_len,
+        header_len: 128,
         width,
         height,
         mips,
-        bc3: fourcc == b"DXT5" || fourcc == b"DXT3",
+        bc3: fourcc == "DXT5",
     })
 }
 
@@ -111,8 +143,8 @@ fn encode_bc3_alpha_block(alphas: &[u8]) -> [u8; 8] {
     let mut pal = [0u16; 8];
     pal[0] = a0 as u16;
     pal[1] = a1 as u16;
-    for i in 1..7u16 {
-        pal[(i + 1) as usize] = (i * a0 as u16 + (7 - i) * a1 as u16) / 7;
+    for i in 0..6u16 {
+        pal[2 + i as usize] = ((6 - i) * a0 as u16 + (1 + i) * a1 as u16) / 7;
     }
     let mut bits = 0u64;
     for (k, &a) in alphas.iter().enumerate() {
@@ -194,7 +226,7 @@ fn encode_mips(rgba: &[u8], mut w: usize, mut h: usize, mips: usize, bc3: bool) 
 
 /// Bake `rgba` (or a flat color when `rgba` is smaller than the target) into
 /// the stock DDS's format, keeping the same mip layout. The result is padded
-/// to the stock file's length.
+/// to the stock file's length. DXT1 refuses any alpha below 255.
 pub fn bake(rgba: &[u8], stock: &[u8], fill: Option<[u8; 4]>) -> Result<Vec<u8>> {
     let info = dds_info(stock)?;
     let target = info.width * info.height * 4;
@@ -213,6 +245,11 @@ pub fn bake(rgba: &[u8], stock: &[u8], fill: Option<[u8; 4]>) -> Result<Vec<u8>>
             rgba[..target].to_vec()
         }
     };
+    if !info.bc3 && data.chunks(4).any(|pixel| pixel[3] < 255) {
+        return Err(
+            "DXT1 cannot store alpha; use an opaque image or import into a DXT5 slot".into(),
+        );
+    }
     let mut out = stock[..info.header_len].to_vec();
     out.extend_from_slice(&encode_mips(
         &data,
