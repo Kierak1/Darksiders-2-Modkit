@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ds2_modkit::map::{propmesh, roommat, roommesh, texmap, townmodels, worldmap};
+use ds2_modkit::map::{propmesh, roommat, roommesh, terrain, texmap, townmodels, worldmap};
 use ds2_modkit::obsp::payload as obsp_payload;
 use ds2_modkit::pack::{dds, manifest, obpk, upak};
 
@@ -1446,7 +1446,7 @@ impl App {
                 self.map_props.push(layer);
             }
         }
-        self.push_tristone_ground();
+        self.load_terrain_at_target();
         self.map_room_cam = None;
         format!(
             "props {placed}/{total_matches} nearby placed (budget {MAP_PROP_BUDGET}), {tris} tris ({textured} textured), {uvs} with uvs, {} records",
@@ -1454,75 +1454,54 @@ impl App {
         )
     }
 
-    /// shortcut: terrain heightfields are not decoded, so fill the Tri-Stone
-    /// plaza void with a low stone slab beneath its real stairs and platforms.
-    fn push_tristone_ground(&mut self) {
-        let not_world = self
+    /// Decode the real terrain render chunks for the tile containing the
+    /// camera target. The 17×17 float height grids live in the tile's `.tnode`
+    /// member; geometry is placed on the 16×16 node grid.
+    fn load_terrain_at_target(&mut self) {
+        let is_world = self
             .map_world
             .and_then(|i| self.map_world_names.get(i))
-            .is_none_or(|n| !n.eq_ignore_ascii_case("world"));
-        let [x, y, z] = self.cam_target;
-        if not_world
-            || !(x > -500.0
-                && x < 7000.0
-                && y > -21000.0
-                && y < -14000.0
-                && z > 13500.0
-                && z < 17000.0)
-        {
+            .is_some_and(|n| n.eq_ignore_ascii_case("world"));
+        if !is_world {
             return;
         }
-        let (x0, x1, y0, y1, z0) = (-800.0f32, 7200.0, -20700.0, -14200.0, 14100.0);
+        let Ok(data) = std::fs::read(self.media.join("manifest.bin")) else {
+            return;
+        };
+        let Ok(m) = manifest::parse(&data) else {
+            return;
+        };
+        let (tx, ty) = terrain::tile_of(self.cam_target);
         let key = self
             .map_tex_by_name
             .keys()
             .find(|k| *k == "z1_makerbrick")
             .or_else(|| self.map_tex_by_name.keys().find(|k| k.contains("wall")))
-            .cloned();
-        let tex_id = key
-            .as_ref()
-            .and_then(|k| self.map_tex_by_name.get(k))
-            .copied()
-            .unwrap_or(u32::MAX);
-        let textured = key.is_some();
-        let (nx, ny) = (40usize, 32usize);
-        let mut positions = Vec::with_capacity((nx + 1) * (ny + 1));
-        let mut uvs = Vec::with_capacity((nx + 1) * (ny + 1));
-        for iy in 0..=ny {
-            for ix in 0..=nx {
-                let px = x0 + (x1 - x0) * ix as f32 / nx as f32;
-                let py = y0 + (y1 - y0) * iy as f32 / ny as f32;
-                positions.push([px, py, z0]);
-                uvs.push([(px - x0) / 512.0, (py - y0) / 512.0]);
+            .cloned()
+            .unwrap_or_default();
+        let tex_id = self.map_tex_by_name.get(&key).copied().unwrap_or(u32::MAX);
+        match terrain::TerrainTile::load(&self.media, &m, tx, ty) {
+            Ok(tile) => {
+                let nodes = tile.nodes.len();
+                let mut tris = 0usize;
+                for mut mesh in tile.nodes {
+                    tris += mesh.indices.len() / 3;
+                    mesh.material = key.clone();
+                    mesh.uvs = mesh
+                        .positions
+                        .iter()
+                        .map(|p| [p[0] / 512.0, p[1] / 512.0])
+                        .collect();
+                    let layer =
+                        PropLayer::new(usize::MAX, &mesh, [0.0; 3], [0.0; 3], key.clone(), tex_id);
+                    self.map_props.push(layer);
+                }
+                self.log(format!(
+                    "map: terrain tile ({tx},{ty}) {nodes} chunks, {tris} tris"
+                ));
             }
+            Err(e) => self.log(format!("map: terrain tile ({tx},{ty}): {e}")),
         }
-        let mut indices = Vec::with_capacity(nx * ny * 6);
-        for iy in 0..ny {
-            for ix in 0..nx {
-                let a = (iy * (nx + 1) + ix) as u16;
-                let b = a + 1;
-                let c = a + (nx + 1) as u16;
-                let d = c + 1;
-                indices.extend_from_slice(&[a, b, d, a, d, c]);
-            }
-        }
-        let mesh = propmesh::PropMesh {
-            name: "tristone-ground".into(),
-            material: key.clone().unwrap_or_default(),
-            positions,
-            indices,
-            uvs: if textured { uvs } else { Vec::new() },
-            color: [118, 112, 99],
-        };
-        let layer = PropLayer::new(
-            usize::MAX,
-            &mesh,
-            [0.0; 3],
-            [0.0; 3],
-            key.unwrap_or_default(),
-            tex_id,
-        );
-        self.map_props.push(layer);
     }
 
     /// Decode a DDS file and use it as a full-mesh texture override.

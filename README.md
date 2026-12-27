@@ -118,9 +118,10 @@ to decoded meshes by their exact name after stripping instance suffixes — a
 short shared prefix such as `z1_town` must not steal a placement. The prop
 scan also reads `z1_modularset` group models (stairs/columns) and the compact
 `world_z1_twn_rm02` record's three index lists, shared float positions and
-stride-48 UVs. Terrain heightfields are still not decoded; a low flat stone
-slab under the real stairs/platforms in the town plaza keeps gaps out of the
-preview.
+stride-48 UVs. Terrain is decoded from the tile's `.tnode` member: 17×17
+float height chunks are matched to the `.thrnode` node mask and placed on the
+16×16 node grid, replacing the old flat plaza slab. The chunks use the
+existing stone preview material rather than the terrain layer blend.
 
 The **Textures tab** is a native texture workflow: pick an asset, **Scan
 textures**, choose a DDS slot, preview it (DXT1/2/3/4/5, BC4/BC5 and raw
