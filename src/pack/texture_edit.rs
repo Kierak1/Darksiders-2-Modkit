@@ -288,17 +288,12 @@ fn decode_obpk_payload(stock: &[u8]) -> Result<(bool, Vec<u8>)> {
     Ok((false, payload))
 }
 
-/// Replace one DDS slot in a decoded OBPK with an already-encoded DDS of the
-/// same format, any power-of-two size up to 8192. The enclosing member's size
-/// is updated, the archive rebuilt and the new member decoded back to verify
-/// it matches `baked`. Returns the rebuilt OBPK bytes.
-pub fn rebuild_obpk_with_texture(
-    carved: &[u8],
+fn validated_slot<'a>(
+    slots: &'a [TextureSlot],
     payload: &[u8],
     slot_index: usize,
     baked: &[u8],
-) -> Result<Vec<u8>> {
-    let slots = inspect_payload(payload);
+) -> Result<&'a TextureSlot> {
     let slot = slots.get(slot_index).ok_or_else(|| {
         format!(
             "texture slot {slot_index} out of range ({} found)",
@@ -329,50 +324,115 @@ pub fn rebuild_obpk_with_texture(
     if dds::dds_size_at(baked, 0) as usize != baked.len() {
         return Err("replacement DDS length does not match its header/mip layout".into());
     }
+    Ok(slot)
+}
+
+/// Replace one or more DDS slots in a decoded OBPK with already-encoded DDS
+/// images of the same format at any power-of-two size up to 8192. Every
+/// enclosing OBPK member is resized, the archive is rebuilt, and each affected
+/// member is decoded back and compared with the expected payload bytes.
+pub fn rebuild_obpk_with_textures(
+    carved: &[u8],
+    payload: &[u8],
+    replacements: &[(usize, &[u8])],
+) -> Result<Vec<u8>> {
+    if replacements.is_empty() {
+        return Err("no texture replacements given".into());
+    }
+    let slots = inspect_payload(payload);
     let table = obp_table::parse(carved)?;
-    let slot_start = slot.offset as u64;
-    let slot_end = slot_start + slot.len as u64;
-    let member_index = table
+    let mut seen = std::collections::HashSet::new();
+    let mut planned = Vec::with_capacity(replacements.len());
+    for &(slot_index, baked) in replacements {
+        if !seen.insert(slot_index) {
+            return Err(format!("texture slot {slot_index} is listed twice").into());
+        }
+        let slot = validated_slot(&slots, payload, slot_index, baked)?;
+        planned.push((slot, baked));
+    }
+
+    // Splice from the highest offset down so the earlier offsets stay valid.
+    planned.sort_by_key(|(slot, _)| std::cmp::Reverse(slot.offset));
+    let mut new_payload = payload.to_vec();
+    let mut deltas: std::collections::BTreeMap<usize, isize> = std::collections::BTreeMap::new();
+    for (slot, baked) in &planned {
+        let slot_start = slot.offset as u64;
+        let slot_end = slot_start + slot.len as u64;
+        let member_index = table
+            .members
+            .iter()
+            .position(|m| slot_start >= m.offset && slot_end <= m.offset + m.size)
+            .ok_or("texture slot is not inside any OBPK member")?;
+        let delta = isize::try_from(baked.len())
+            .ok()
+            .and_then(|n| n.checked_sub(slot.len as isize))
+            .ok_or("texture replacement size out of range")?;
+        let entry = deltas.entry(member_index).or_insert(0);
+        *entry = entry
+            .checked_add(delta)
+            .ok_or("OBP: member size overflow")?;
+        new_payload.splice(slot.offset..slot.offset + slot.len, baked.iter().copied());
+    }
+    let new_sizes: Vec<usize> = table
         .members
         .iter()
-        .position(|m| slot_start >= m.offset && slot_end <= m.offset + m.size)
-        .ok_or("texture slot is not inside any OBPK member")?;
-    let member = &table.members[member_index];
-    let new_member_size = (member.size as usize)
-        .checked_sub(slot.len)
-        .and_then(|n| n.checked_add(baked.len()))
-        .ok_or("OBP: member size overflow")?;
-    let mut new_payload = Vec::with_capacity(payload.len() - slot.len + baked.len());
-    new_payload.extend_from_slice(&payload[..slot.offset]);
-    new_payload.extend_from_slice(baked);
-    new_payload.extend_from_slice(&payload[slot.offset + slot.len..]);
-    let rebuilt = obpk::repack_resized(carved, &new_payload, &[(member_index, new_member_size)])?;
+        .enumerate()
+        .map(|(index, member)| {
+            let size = member.size as isize + deltas.get(&index).copied().unwrap_or(0);
+            usize::try_from(size).map_err(|_| "OBP: member size overflow".into())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let overrides: Vec<(usize, usize)> = deltas.keys().map(|&i| (i, new_sizes[i])).collect();
+    let rebuilt = obpk::repack_resized(carved, &new_payload, &overrides)?;
+
     let back = obp_table::parse(&rebuilt)?;
-    let back_member = back
-        .members
-        .get(member_index)
-        .ok_or("rebuilt OBPK is missing the resized member")?;
-    if back_member.size != new_member_size as u64 {
-        return Err("rebuilt OBPK member size does not match the replacement".into());
+    let mut new_offset = 0usize;
+    let mut offsets = Vec::with_capacity(back.members.len());
+    for member in &back.members {
+        offsets.push(new_offset);
+        new_offset = new_offset
+            .checked_add(member.size as usize)
+            .ok_or("rebuilt OBPK payload size overflow")?;
     }
-    let bytes = obp_table::extract_member(&rebuilt, &back, member_index)?;
-    let relative = (slot.offset as u64 - member.offset) as usize;
-    let end = relative
-        .checked_add(baked.len())
-        .ok_or("texture slot range overflow")?;
-    if bytes.get(relative..end) != Some(baked) {
-        return Err("rebuilt OBPK does not decode back to the replacement texture".into());
+    if new_offset != new_payload.len() {
+        return Err("rebuilt OBPK payload length does not match the replacement".into());
+    }
+    for &member_index in deltas.keys() {
+        let member = back
+            .members
+            .get(member_index)
+            .ok_or("rebuilt OBPK is missing a resized member")?;
+        if member.size != new_sizes[member_index] as u64 {
+            return Err("rebuilt OBPK member size does not match the replacement".into());
+        }
+        let start = offsets[member_index];
+        let expected = new_payload
+            .get(start..start + member.size as usize)
+            .ok_or("rebuilt member range is out of range")?;
+        let actual = obp_table::extract_member(&rebuilt, &back, member_index)?;
+        if actual != expected {
+            return Err("rebuilt OBPK does not decode back to the replacement textures".into());
+        }
     }
     Ok(rebuilt)
 }
 
-/// Carve one manifest asset, replace a slot with a DDS of any size and return
-/// the rebuilt OBPK bytes (nothing is written to the game).
-pub fn rebuild_asset_with_texture(
-    media_dir: &Path,
-    asset: &str,
+/// Single-slot form of [`rebuild_obpk_with_textures`].
+pub fn rebuild_obpk_with_texture(
+    carved: &[u8],
+    payload: &[u8],
     slot_index: usize,
     baked: &[u8],
+) -> Result<Vec<u8>> {
+    rebuild_obpk_with_textures(carved, payload, &[(slot_index, baked)])
+}
+
+/// Carve one manifest asset, replace one or more slots with DDS images of any
+/// size and return the rebuilt OBPK bytes (nothing is written to the game).
+pub fn rebuild_asset_with_textures(
+    media_dir: &Path,
+    asset: &str,
+    replacements: &[(usize, &[u8])],
 ) -> Result<Vec<u8>> {
     let manifest_bytes = std::fs::read(media_dir.join("manifest.bin"))?;
     let m = manifest::parse(&manifest_bytes)?;
@@ -381,7 +441,17 @@ pub fn rebuild_asset_with_texture(
         .ok_or_else(|| format!("asset not found in manifest: {asset}"))?;
     let carved = upak::carve(media_dir, &m, entry)?;
     let (_, payload) = decode_obpk_payload(&carved)?;
-    rebuild_obpk_with_texture(&carved, &payload, slot_index, baked)
+    rebuild_obpk_with_textures(&carved, &payload, replacements)
+}
+
+/// Single-slot form of [`rebuild_asset_with_textures`].
+pub fn rebuild_asset_with_texture(
+    media_dir: &Path,
+    asset: &str,
+    slot_index: usize,
+    baked: &[u8],
+) -> Result<Vec<u8>> {
+    rebuild_asset_with_textures(media_dir, asset, &[(slot_index, baked)])
 }
 
 /// Carve one manifest asset and decode its OBPK payload for read-only inspection.

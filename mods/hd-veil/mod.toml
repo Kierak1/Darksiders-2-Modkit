@@ -1,0 +1,5 @@
+name = "HD textures: The Veil (Zone_00 diffuses, 2x; CrowRock 4096 left as-is)"
+
+[[asset]]
+asset = "world/environments/Zone_00/zone00_modulardungeon"
+file = "payloads/zone00_modulardungeon.obpk"

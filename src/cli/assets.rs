@@ -277,26 +277,34 @@ fn tex_bake(args: &[String]) -> ds2_modkit::Result<()> {
 }
 
 fn tex_rebuild(args: &[String], media: &Path) -> ds2_modkit::Result<()> {
-    let asset = args
-        .get(1)
-        .ok_or("usage: ds2-modkit tex-rebuild <asset> <slot> <replacement.dds> <out.obpk>")?;
-    let slot: usize = args
-        .get(2)
-        .ok_or("usage: ds2-modkit tex-rebuild <asset> <slot> <replacement.dds> <out.obpk>")?
-        .parse()
-        .map_err(|_| "texture slot must be a number")?;
-    let dds_path = args
-        .get(3)
-        .ok_or("usage: ds2-modkit tex-rebuild <asset> <slot> <replacement.dds> <out.obpk>")?;
-    let out_path = args
-        .get(4)
-        .ok_or("usage: ds2-modkit tex-rebuild <asset> <slot> <replacement.dds> <out.obpk>")?;
-    let baked = std::fs::read(dds_path)?;
+    let usage = "usage: ds2-modkit tex-rebuild <asset> <out.obpk> <slot>=<replacement.dds> [...]";
+    let asset = args.get(1).ok_or(usage)?;
+    let out_path = args.get(2).ok_or(usage)?;
+    let mut baked_files: Vec<Vec<u8>> = Vec::new();
+    let mut replacements: Vec<(usize, usize)> = Vec::new();
+    for arg in args.iter().skip(3) {
+        let (slot, path) = arg
+            .split_once('=')
+            .ok_or("replacement must be <slot>=<replacement.dds>")?;
+        let slot: usize = slot.parse().map_err(|_| "texture slot must be a number")?;
+        let index = baked_files.len();
+        baked_files.push(std::fs::read(path)?);
+        replacements.push((slot, index));
+    }
+    if replacements.is_empty() {
+        return Err(usage.into());
+    }
+    let pairs: Vec<(usize, &[u8])> = replacements
+        .iter()
+        .map(|&(slot, index)| (slot, baked_files[index].as_slice()))
+        .collect();
     let rebuilt =
-        ds2_modkit::pack::texture_edit::rebuild_asset_with_texture(media, asset, slot, &baked)?;
+        ds2_modkit::pack::texture_edit::rebuild_asset_with_textures(media, asset, &pairs)?;
     std::fs::write(out_path, &rebuilt)?;
+    let slots: Vec<String> = pairs.iter().map(|(slot, _)| slot.to_string()).collect();
     println!(
-        "rebuilt {asset} slot {slot} -> {out_path} ({} bytes)",
+        "rebuilt {asset} slots [{}] -> {out_path} ({} bytes)",
+        slots.join(", "),
         rebuilt.len()
     );
     Ok(())

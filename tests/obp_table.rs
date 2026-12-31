@@ -914,6 +914,63 @@ fn rebuild_obpk_with_texture_grows_a_slot_in_both_variants() {
 }
 
 #[test]
+fn rebuild_obpk_with_textures_replaces_multiple_slots_at_once() {
+    for variant in [0u8, 1] {
+        let stock_a = dds_stock(b"DXT1", 4, 4);
+        let stock_b = dds_stock(b"DXT5", 8, 8);
+        let baked_a = texbake::bake(&[30u8, 100, 200, 255].repeat(16), &stock_a, None).unwrap();
+        let baked_b = texbake::bake(&[200u8, 30, 40, 128].repeat(64), &stock_b, None).unwrap();
+        let other = pattern(500, 9);
+        let members = vec![
+            (6u32, b"ta".as_slice(), baked_a.clone()),
+            (0, b"bod".as_slice(), other.clone()),
+            (6, b"tb".as_slice(), baked_b.clone()),
+        ];
+        let stock = make_obp(&members, true, variant);
+        let payload: Vec<u8> = baked_a
+            .iter()
+            .chain(&other)
+            .chain(&baked_b)
+            .copied()
+            .collect();
+        let big_a =
+            texbake::bake_resized(&[10u8, 200, 40, 255].repeat(64), &stock_a, 8, 8).unwrap();
+        let big_b =
+            texbake::bake_resized(&[10u8, 20, 240, 255].repeat(256), &stock_b, 16, 16).unwrap();
+
+        let rebuilt =
+            texture_edit::rebuild_obpk_with_textures(&stock, &payload, &[(0, &big_a), (1, &big_b)])
+                .unwrap();
+        let table = obp_table::parse(&rebuilt).unwrap();
+        assert_eq!(table.members[0].size, big_a.len() as u64);
+        assert_eq!(table.members[1].size, other.len() as u64);
+        assert_eq!(table.members[2].size, big_b.len() as u64);
+        assert_eq!(
+            obp_table::extract_member(&rebuilt, &table, 0).unwrap(),
+            big_a
+        );
+        assert_eq!(
+            obp_table::extract_member(&rebuilt, &table, 1).unwrap(),
+            other
+        );
+        assert_eq!(
+            obp_table::extract_member(&rebuilt, &table, 2).unwrap(),
+            big_b
+        );
+
+        // A slot listed twice is refused before any archive bytes are made.
+        assert!(texture_edit::rebuild_obpk_with_textures(
+            &stock,
+            &payload,
+            &[(0, &big_a), (0, &big_a)]
+        )
+        .is_err());
+        // An empty replacement list is refused too.
+        assert!(texture_edit::rebuild_obpk_with_textures(&stock, &payload, &[]).is_err());
+    }
+}
+
+#[test]
 fn table_type_is_send_and_debug() {
     fn assert_send<T: Send>() {}
     assert_send::<Table>();

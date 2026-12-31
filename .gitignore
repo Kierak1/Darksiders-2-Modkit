@@ -5,6 +5,7 @@ __pycache__/
 /Game/
 /mods/cj-textures/payloads/
 /mods/hd-example/payloads/
+/mods/hd-veil/payloads/
 
 # AI/agent tooling and local session notes
 /AGENTS.md

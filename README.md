@@ -72,7 +72,7 @@ cargo run --release -- dds-extract media/_modkit_work/armor.dec media/_modkit_wo
 cargo run --release -- dds-inject  media/_modkit_work/armor.dec media/_modkit_work/armor_textures
 cargo run --release -- tex-bake stock.dds out.dds atlas.rgba      # or: --fill 128,128,255
 cargo run --release -- tex-bake stock.dds out.dds atlas.rgba 2048 2048  # bake at a new size (DXT1/DXT5)
-cargo run --release -- tex-rebuild world/environments/Zone_01/zone01_town 10 t10_2048.dds out.obpk  # resized texture -> rebuilt OBPK (no game write)
+cargo run --release -- tex-rebuild world/environments/Zone_01/zone01_town out.obpk 10=t10_2048.dds  # resized texture(s) -> rebuilt OBPK (no game write)
 cargo run --release --bin ds2-modkit-gui   # graphical toolkit
 cargo run --release -- world-dump            # worlds.bin + worldnodes64 overview
 cargo run --release -- world-show z2_world   # world tree (regions/sky)
