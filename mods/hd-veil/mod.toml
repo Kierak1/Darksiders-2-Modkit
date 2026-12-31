@@ -1,4 +1,4 @@
-name = "HD textures: The Veil (Zone_00 diffuses, 2x; CrowRock 4096 left as-is)"
+name = "HD textures: The Veil (Zone_00 diffuses 2x; CrowRock 4096 -> 8192)"
 
 [[asset]]
 asset = "world/environments/Zone_00/zone00_modulardungeon"
