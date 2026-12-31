@@ -327,6 +327,83 @@ fn validated_slot<'a>(
     Ok(slot)
 }
 
+fn u16_at(data: &[u8], at: usize) -> Option<u16> {
+    data.get(at..at + 2)
+        .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
+}
+
+fn u32_at(data: &[u8], at: usize) -> Option<u32> {
+    data.get(at..at + 4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+}
+
+fn mip_count(width: usize, height: usize) -> usize {
+    (usize::BITS - width.max(height).leading_zeros()) as usize
+}
+
+/// The OBPK metadata blob ends with one 15-byte resource record per texture:
+/// `[u16 id][u16 64KB pages][u32 7][u8 flags][u8 mips][u8 kind][u16 w][u16 h]`.
+/// The engine sizes and decodes textures from this record, so a resized DDS
+/// must carry the new width, height, mip count and page count here too. The
+/// record array is located by matching the stock DDS dimensions in slot order
+/// and is refused if its stock fields do not agree with the stock DDS header.
+fn patch_texture_descriptors(
+    carved: &[u8],
+    slots: &[TextureSlot],
+    replacements: &[(usize, &[u8])],
+) -> Result<Vec<u8>> {
+    let table = obp_table::parse(carved)?;
+    let member_count = table.members.len();
+    let names_end = u32_at(carved, 17).ok_or("OBP: truncated header")? as usize;
+    let metadata_size = u32_at(carved, 21).ok_or("OBP: truncated header")? as usize;
+    let values_start = names_end
+        .checked_add(metadata_size)
+        .and_then(|end| end.checked_sub(4 * member_count))
+        .filter(|&end| end >= names_end && end <= carved.len())
+        .ok_or("OBP: texture records lie outside the metadata block")?;
+    let textures = slots.len();
+    let span = 15 * textures;
+    let start = (span > 0 && values_start - names_end >= span)
+        .then(|| {
+            (names_end..=values_start - span).rev().find(|&s| {
+                (0..textures).all(|i| {
+                    u16_at(carved, s + 15 * i + 11) == Some(slots[i].width as u16)
+                        && u16_at(carved, s + 15 * i + 13) == Some(slots[i].height as u16)
+                })
+            })
+        })
+        .flatten()
+        .ok_or("OBP: no texture resource records match the stock DDS dimensions")?;
+    let mut patched = carved.to_vec();
+    for &(slot_index, baked) in replacements {
+        let slot = &slots[slot_index];
+        let (width, height) = texbake::target_dimensions(baked)?;
+        if (width, height) == (slot.width, slot.height) {
+            continue;
+        }
+        let record = start + 15 * slot_index;
+        let stock_mips = mip_count(slot.width, slot.height);
+        let stock_pages = ((slot.len - 128) / 65536) as u16;
+        let same_shape = u32_at(carved, record + 4) == Some(7)
+            && u16_at(carved, record + 2) == Some(stock_pages)
+            && carved.get(record + 9).copied() == Some(stock_mips as u8)
+            && carved.get(record + 10).copied() == Some(1);
+        if !same_shape {
+            return Err(format!(
+                "texture resource record for slot {slot_index} has an unexpected shape; refusing to resize"
+            )
+            .into());
+        }
+        let pages = ((baked.len() - 128) / 65536) as u16;
+        let mips = mip_count(width, height) as u8;
+        patched[record + 2..record + 4].copy_from_slice(&pages.to_le_bytes());
+        patched[record + 9] = mips;
+        patched[record + 11..record + 13].copy_from_slice(&(width as u16).to_le_bytes());
+        patched[record + 13..record + 15].copy_from_slice(&(height as u16).to_le_bytes());
+    }
+    Ok(patched)
+}
+
 /// Replace one or more DDS slots in a decoded OBPK with already-encoded DDS
 /// images of the same format at any power-of-two size up to 8192. Every
 /// enclosing OBPK member is resized, the archive is rebuilt, and each affected
@@ -383,7 +460,8 @@ pub fn rebuild_obpk_with_textures(
         })
         .collect::<Result<Vec<_>>>()?;
     let overrides: Vec<(usize, usize)> = deltas.keys().map(|&i| (i, new_sizes[i])).collect();
-    let rebuilt = obpk::repack_resized(carved, &new_payload, &overrides)?;
+    let patched = patch_texture_descriptors(carved, &slots, replacements)?;
+    let rebuilt = obpk::repack_resized(&patched, &new_payload, &overrides)?;
 
     let back = obp_table::parse(&rebuilt)?;
     let mut new_offset = 0usize;

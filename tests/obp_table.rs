@@ -20,6 +20,35 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
+fn dds_descriptor(data: &[u8]) -> Option<[u8; 15]> {
+    if data.len() < 128 || &data[..4] != b"DDS " {
+        return None;
+    }
+    let w = u32::from_le_bytes(data[16..20].try_into().ok()?) as usize;
+    let h = u32::from_le_bytes(data[12..16].try_into().ok()?) as usize;
+    let mips = u32::from_le_bytes(data[28..32].try_into().ok()?);
+    let flags = u32::from_le_bytes(data[80..84].try_into().ok()?);
+    if flags & 0x4 == 0 {
+        return None;
+    }
+    let flag = match &data[84..88] {
+        b"DXT1" => 0x0f,
+        b"DXT5" => 0x11,
+        _ => return None,
+    };
+    let pages = ((data.len() - 128) / 65536) as u16;
+    let mut r = [0u8; 15];
+    r[0..2].copy_from_slice(&22000u16.to_le_bytes());
+    r[2..4].copy_from_slice(&pages.to_le_bytes());
+    r[4..8].copy_from_slice(&7u32.to_le_bytes());
+    r[8] = flag;
+    r[9] = mips as u8;
+    r[10] = 1;
+    r[11..13].copy_from_slice(&(w as u16).to_le_bytes());
+    r[13..15].copy_from_slice(&(h as u16).to_le_bytes());
+    Some(r)
+}
+
 /// Mirrors the upstream synthetic Deathinitive OBPK fixture: groups only
 /// consecutive type ids, optional name table, either payload variant.
 fn make_obp(members: &[(u32, &[u8], Vec<u8>)], named: bool, variant: u8) -> Vec<u8> {
@@ -80,6 +109,15 @@ fn make_obp(members: &[(u32, &[u8], Vec<u8>)], named: bool, variant: u8) -> Vec<
         }
     }
     let names_end = table_offset + table.len();
+    // One 15-byte texture resource record per DDS member, in slot order (the
+    // shape the engine reads width/height/mips/pages from).
+    for (type_id, _, data) in members {
+        if *type_id == 6 {
+            if let Some(record) = dds_descriptor(data) {
+                table.extend_from_slice(&record);
+            }
+        }
+    }
     for _ in members {
         table.extend_from_slice(&[0u8; 8]);
     }
@@ -897,6 +935,21 @@ fn rebuild_obpk_with_texture_grows_a_slot_in_both_variants() {
         let (w, h, px) = dds::decode(&bigger).unwrap();
         assert_eq!((w, h), (8, 8));
         assert!(px.iter().all(|p| p[1] > 150));
+        // The engine sizes textures from the 15-byte resource record; it must
+        // carry the replacement's dimensions, mip count and 64KB page count.
+        let mut record = [0u8; 15];
+        record[0..2].copy_from_slice(&22000u16.to_le_bytes());
+        record[2..4].copy_from_slice(&(((bigger.len() - 128) / 65536) as u16).to_le_bytes());
+        record[4..8].copy_from_slice(&7u32.to_le_bytes());
+        record[8] = 0x0f;
+        record[9] = 4;
+        record[10] = 1;
+        record[11..13].copy_from_slice(&8u16.to_le_bytes());
+        record[13..15].copy_from_slice(&8u16.to_le_bytes());
+        assert!(
+            rebuilt.windows(15).any(|w| w == record.as_slice()),
+            "rebuilt archive has no 8x8 texture resource record"
+        );
 
         // DXT5 into a DXT1 slot, or a DDS with a bad length, is refused.
         let dxt5_stock = dds_stock(b"DXT5", 8, 8);
@@ -968,6 +1021,20 @@ fn rebuild_obpk_with_textures_replaces_multiple_slots_at_once() {
         // An empty replacement list is refused too.
         assert!(texture_edit::rebuild_obpk_with_textures(&stock, &payload, &[]).is_err());
     }
+}
+
+#[test]
+fn rebuild_refuses_to_resize_without_texture_resource_records() {
+    let stock_dds = dds_stock(b"DXT1", 4, 4);
+    let baked = texbake::bake(&[1u8, 2, 3, 255].repeat(16), &stock_dds, None).unwrap();
+    // A DDS blob inside a non-texture member gets no 15-byte resource record.
+    let stock = make_obp(&[(0u32, b"bod".as_slice(), baked.clone())], true, 0);
+    let bigger = texbake::bake_resized(&[9u8, 8, 7, 255].repeat(64), &stock_dds, 8, 8).unwrap();
+    let err = texture_edit::rebuild_obpk_with_texture(&stock, &baked, 0, &bigger).unwrap_err();
+    assert!(
+        err.to_string().contains("texture resource records"),
+        "{err}"
+    );
 }
 
 #[test]
