@@ -1,7 +1,7 @@
 //! Inspect and replace pixels in existing DDS slots, then rebuild the
 //! containing OBPK asset. Material/resource-directory edits are out of scope.
 
-use crate::pack::{dds, manifest, obpk, texbake, upak};
+use crate::pack::{dds, manifest, obp_table, obpk, texbake, upak};
 use crate::{Error, Result};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -286,6 +286,102 @@ fn decode_obpk_payload(stock: &[u8]) -> Result<(bool, Vec<u8>)> {
     let (_, payload) =
         obpk::decompress(stock).map_err(|e| format!("OBPK payload decode failed: {e}"))?;
     Ok((false, payload))
+}
+
+/// Replace one DDS slot in a decoded OBPK with an already-encoded DDS of the
+/// same format, any power-of-two size up to 8192. The enclosing member's size
+/// is updated, the archive rebuilt and the new member decoded back to verify
+/// it matches `baked`. Returns the rebuilt OBPK bytes.
+pub fn rebuild_obpk_with_texture(
+    carved: &[u8],
+    payload: &[u8],
+    slot_index: usize,
+    baked: &[u8],
+) -> Result<Vec<u8>> {
+    let slots = inspect_payload(payload);
+    let slot = slots.get(slot_index).ok_or_else(|| {
+        format!(
+            "texture slot {slot_index} out of range ({} found)",
+            slots.len()
+        )
+    })?;
+    if !slot.can_replace {
+        return Err(format!(
+            "slot {slot_index} cannot be replaced: {}",
+            slot.reason.as_deref().unwrap_or("unsupported target")
+        )
+        .into());
+    }
+    let stock = slot.dds(payload)?;
+    let stock_format = texbake::target_format(stock)?;
+    let baked_format = texbake::target_format(baked)
+        .map_err(|e| format!("replacement is not a bakeable DDS: {e}"))?;
+    if stock_format != baked_format {
+        return Err(format!(
+            "replacement format {baked_format} does not match target {stock_format}"
+        )
+        .into());
+    }
+    let (width, height) = texbake::target_dimensions(baked)?;
+    if !width.is_power_of_two() || !height.is_power_of_two() {
+        return Err("replacement dimensions must be powers of two".into());
+    }
+    if dds::dds_size_at(baked, 0) as usize != baked.len() {
+        return Err("replacement DDS length does not match its header/mip layout".into());
+    }
+    let table = obp_table::parse(carved)?;
+    let slot_start = slot.offset as u64;
+    let slot_end = slot_start + slot.len as u64;
+    let member_index = table
+        .members
+        .iter()
+        .position(|m| slot_start >= m.offset && slot_end <= m.offset + m.size)
+        .ok_or("texture slot is not inside any OBPK member")?;
+    let member = &table.members[member_index];
+    let new_member_size = (member.size as usize)
+        .checked_sub(slot.len)
+        .and_then(|n| n.checked_add(baked.len()))
+        .ok_or("OBP: member size overflow")?;
+    let mut new_payload = Vec::with_capacity(payload.len() - slot.len + baked.len());
+    new_payload.extend_from_slice(&payload[..slot.offset]);
+    new_payload.extend_from_slice(baked);
+    new_payload.extend_from_slice(&payload[slot.offset + slot.len..]);
+    let rebuilt = obpk::repack_resized(carved, &new_payload, &[(member_index, new_member_size)])?;
+    let back = obp_table::parse(&rebuilt)?;
+    let back_member = back
+        .members
+        .get(member_index)
+        .ok_or("rebuilt OBPK is missing the resized member")?;
+    if back_member.size != new_member_size as u64 {
+        return Err("rebuilt OBPK member size does not match the replacement".into());
+    }
+    let bytes = obp_table::extract_member(&rebuilt, &back, member_index)?;
+    let relative = (slot.offset as u64 - member.offset) as usize;
+    let end = relative
+        .checked_add(baked.len())
+        .ok_or("texture slot range overflow")?;
+    if bytes.get(relative..end) != Some(baked) {
+        return Err("rebuilt OBPK does not decode back to the replacement texture".into());
+    }
+    Ok(rebuilt)
+}
+
+/// Carve one manifest asset, replace a slot with a DDS of any size and return
+/// the rebuilt OBPK bytes (nothing is written to the game).
+pub fn rebuild_asset_with_texture(
+    media_dir: &Path,
+    asset: &str,
+    slot_index: usize,
+    baked: &[u8],
+) -> Result<Vec<u8>> {
+    let manifest_bytes = std::fs::read(media_dir.join("manifest.bin"))?;
+    let m = manifest::parse(&manifest_bytes)?;
+    let entry = m
+        .find(asset)
+        .ok_or_else(|| format!("asset not found in manifest: {asset}"))?;
+    let carved = upak::carve(media_dir, &m, entry)?;
+    let (_, payload) = decode_obpk_payload(&carved)?;
+    rebuild_obpk_with_texture(&carved, &payload, slot_index, baked)
 }
 
 /// Carve one manifest asset and decode its OBPK payload for read-only inspection.

@@ -11,6 +11,7 @@ pub(crate) fn run(cmd: &str, args: &[String], media: &Path) -> Option<ds2_modkit
         "dds-extract" => Some(dds_extract(args)),
         "dds-inject" => Some(dds_inject(args)),
         "tex-bake" => Some(tex_bake(args)),
+        "tex-rebuild" => Some(tex_rebuild(args, media)),
         "obpk-probe" => Some(obpk_probe(args)),
         "obpk-unchunk" => Some(obpk_unchunk(args)),
         "obpk-repack" => Some(obpk_repack(args)),
@@ -226,16 +227,26 @@ fn dds_inject(args: &[String]) -> ds2_modkit::Result<()> {
 }
 
 fn tex_bake(args: &[String]) -> ds2_modkit::Result<()> {
-    let stock = args
-        .get(1)
-        .ok_or("usage: ds2-modkit tex-bake <stock.dds> <out.dds> <raw.rgba|--fill r,g,b>")?;
-    let out_path = args
-        .get(2)
-        .ok_or("usage: ds2-modkit tex-bake <stock.dds> <out.dds> <raw.rgba|--fill r,g,b>")?;
+    let stock = args.get(1).ok_or(
+        "usage: ds2-modkit tex-bake <stock.dds> <out.dds> <raw.rgba|--fill r,g,b> [width height]",
+    )?;
+    let out_path = args.get(2).ok_or(
+        "usage: ds2-modkit tex-bake <stock.dds> <out.dds> <raw.rgba|--fill r,g,b> [width height]",
+    )?;
     let stock_bytes = std::fs::read(stock)?;
-    let arg = args
-        .get(3)
-        .ok_or("usage: ds2-modkit tex-bake <stock.dds> <out.dds> <raw.rgba|--fill r,g,b>")?;
+    let arg = args.get(3).ok_or(
+        "usage: ds2-modkit tex-bake <stock.dds> <out.dds> <raw.rgba|--fill r,g,b> [width height]",
+    )?;
+    let size = match (args.get(4), args.get(5)) {
+        (None, None) => None,
+        (Some(width), Some(height)) => Some((
+            width.parse::<usize>().map_err(|_| "invalid target width")?,
+            height
+                .parse::<usize>()
+                .map_err(|_| "invalid target height")?,
+        )),
+        _ => return Err("tex-bake target size needs both width and height".into()),
+    };
     let baked = if let Some(rgb) = arg.strip_prefix("--fill") {
         let v: Vec<u8> = rgb
             .split(',')
@@ -244,13 +255,50 @@ fn tex_bake(args: &[String]) -> ds2_modkit::Result<()> {
         if v.len() != 3 {
             return Err("usage: --fill r,g,b".into());
         }
-        ds2_modkit::pack::texbake::bake(&[], &stock_bytes, Some([v[0], v[1], v[2], 255]))?
+        match size {
+            Some((w, h)) => {
+                let rgba = [v[0], v[1], v[2], 255].repeat(w * h);
+                ds2_modkit::pack::texbake::bake_resized(&rgba, &stock_bytes, w, h)?
+            }
+            None => {
+                ds2_modkit::pack::texbake::bake(&[], &stock_bytes, Some([v[0], v[1], v[2], 255]))?
+            }
+        }
     } else {
         let rgba = std::fs::read(arg)?;
-        ds2_modkit::pack::texbake::bake(&rgba, &stock_bytes, None)?
+        match size {
+            Some((w, h)) => ds2_modkit::pack::texbake::bake_resized(&rgba, &stock_bytes, w, h)?,
+            None => ds2_modkit::pack::texbake::bake(&rgba, &stock_bytes, None)?,
+        }
     };
     std::fs::write(out_path, &baked)?;
     println!("baked {out_path} ({} bytes)", baked.len());
+    Ok(())
+}
+
+fn tex_rebuild(args: &[String], media: &Path) -> ds2_modkit::Result<()> {
+    let asset = args
+        .get(1)
+        .ok_or("usage: ds2-modkit tex-rebuild <asset> <slot> <replacement.dds> <out.obpk>")?;
+    let slot: usize = args
+        .get(2)
+        .ok_or("usage: ds2-modkit tex-rebuild <asset> <slot> <replacement.dds> <out.obpk>")?
+        .parse()
+        .map_err(|_| "texture slot must be a number")?;
+    let dds_path = args
+        .get(3)
+        .ok_or("usage: ds2-modkit tex-rebuild <asset> <slot> <replacement.dds> <out.obpk>")?;
+    let out_path = args
+        .get(4)
+        .ok_or("usage: ds2-modkit tex-rebuild <asset> <slot> <replacement.dds> <out.obpk>")?;
+    let baked = std::fs::read(dds_path)?;
+    let rebuilt =
+        ds2_modkit::pack::texture_edit::rebuild_asset_with_texture(media, asset, slot, &baked)?;
+    std::fs::write(out_path, &rebuilt)?;
+    println!(
+        "rebuilt {asset} slot {slot} -> {out_path} ({} bytes)",
+        rebuilt.len()
+    );
     Ok(())
 }
 

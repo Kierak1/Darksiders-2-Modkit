@@ -75,6 +75,158 @@ pub fn compress(header: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Rebuild an OBPK from a decoded payload whose members may have changed size.
+///
+/// `resized` lists the new byte length of each changed member by member-table
+/// index; all other members keep their stock size. Both payload variants are
+/// rebuilt and the result is parsed back to check its member table.
+pub fn repack_resized(stock: &[u8], payload: &[u8], resized: &[(usize, usize)]) -> Result<Vec<u8>> {
+    use crate::pack::obp_table::{self, Variant};
+    if !is_obpk(stock) || stock.len() < 30 {
+        return Err("not an OBPK archive".into());
+    }
+    if stock[4] != 0 {
+        return Err("big-endian OBPK is not supported".into());
+    }
+    let table = obp_table::parse(stock)?;
+    let count = table.members.len();
+    let mut sizes: Vec<usize> = table
+        .members
+        .iter()
+        .map(|m| {
+            usize::try_from(m.size).map_err(|_| "OBP: member size does not fit in memory".into())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for &(index, size) in resized {
+        let slot = sizes.get_mut(index).ok_or_else(|| {
+            format!("OBP: resized member index {index} out of range ({count} members)")
+        })?;
+        *slot = size;
+    }
+    let total = sizes
+        .iter()
+        .try_fold(0usize, |sum, &size| sum.checked_add(size))
+        .ok_or("OBP: payload size overflow")?;
+    if payload.len() != total {
+        return Err(format!(
+            "OBP: payload is {} bytes, the member table declares {total}",
+            payload.len()
+        )
+        .into());
+    }
+    if payload.len() > u32::MAX as usize {
+        return Err("OBP: payload exceeds the 32-bit size fields".into());
+    }
+    let payload_offset = get_u32(stock, 25, false)? as usize;
+    let header_len = payload_offset
+        .checked_add(4)
+        .filter(|&end| end <= stock.len())
+        .ok_or("OBP: header out of range")?;
+    let names_end = get_u32(stock, 17, false)? as usize;
+    let metadata_size = get_u32(stock, 21, false)? as usize;
+    let metadata_end = names_end
+        .checked_add(metadata_size)
+        .ok_or("OBP: header offsets out of range")?;
+    let values_start = metadata_end
+        .checked_sub(4 * count)
+        .filter(|&start| start >= names_end && metadata_end <= payload_offset)
+        .ok_or("OBP: member table lies outside the metadata block")?;
+
+    let out = match table.variant {
+        Variant::SingleStream => {
+            for (i, member) in table.members.iter().enumerate() {
+                if get_u32(stock, values_start + i * 4, false)? as u64 != member.size {
+                    return Err(
+                        format!("OBP: single-stream size table disagrees at member {i}").into(),
+                    );
+                }
+            }
+            let mut header = stock[..header_len].to_vec();
+            for (i, &size) in sizes.iter().enumerate() {
+                let size = u32::try_from(size).map_err(|_| "OBP: member size exceeds 32 bits")?;
+                set_u32(&mut header, values_start + i * 4, size, false)?;
+            }
+            compress(&header, payload)?
+        }
+        Variant::ChunkPerMember => {
+            let chunks = scan_chunks(stock)?;
+            if chunks.len() != count {
+                return Err(format!(
+                    "OBP: chunked archive has {} chunks, the table has {count} members",
+                    chunks.len()
+                )
+                .into());
+            }
+            for (i, member) in table.members.iter().enumerate() {
+                let chunk = chunks[i];
+                let stored_offset = get_u32(stock, values_start + i * 4, false)? as u64;
+                if chunk.pos as u64 != member.chunk_offset.unwrap_or(u64::MAX)
+                    || stored_offset != chunk.pos as u64
+                    || chunk.usize_ as u64 != member.size
+                {
+                    return Err(format!("OBP: chunk table disagrees with member {i}").into());
+                }
+            }
+            let last = chunks[count - 1];
+            let tail_start = last
+                .pos
+                .checked_add(4 + last.csize)
+                .filter(|&end| end <= stock.len())
+                .ok_or("OBP: chunk table overruns the file")?;
+            let tail = &stock[tail_start..];
+            let mut out = stock[..payload_offset].to_vec();
+            let mut cursor = 0usize;
+            for (i, &size) in sizes.iter().enumerate() {
+                let bytes = &payload[cursor..cursor + size];
+                cursor += size;
+                let offset =
+                    u32::try_from(out.len()).map_err(|_| "OBP: chunk offset exceeds 32 bits")?;
+                set_u32(&mut out, values_start + i * 4, offset, false)?;
+                let chunk = chunks[i];
+                let compressed = &stock[chunk.pos + 4..chunk.pos + 4 + chunk.csize];
+                let unchanged = size == chunk.usize_ && {
+                    let mut scratch = vec![0u8; chunk.usize_];
+                    let mut decompressor = flate2::Decompress::new(true);
+                    let status = decompressor.decompress(
+                        compressed,
+                        &mut scratch,
+                        flate2::FlushDecompress::Finish,
+                    )?;
+                    status == flate2::Status::StreamEnd
+                        && decompressor.total_out() as usize == chunk.usize_
+                        && scratch == bytes
+                };
+                out.extend_from_slice(&(size as u32).to_le_bytes());
+                if unchanged {
+                    out.extend_from_slice(compressed);
+                } else {
+                    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(9));
+                    encoder.write_all(bytes)?;
+                    out.extend_from_slice(&encoder.finish()?);
+                }
+            }
+            out.extend_from_slice(tail);
+            out
+        }
+    };
+
+    let back = obp_table::parse(&out)?;
+    let same_table = back.variant == table.variant
+        && back.members.len() == count
+        && back
+            .members
+            .iter()
+            .zip(&table.members)
+            .zip(&sizes)
+            .all(|((new, old), &size)| {
+                new.name == old.name && new.type_id == old.type_id && new.size == size as u64
+            });
+    if !same_table {
+        return Err("OBP: rebuilt archive did not parse back to the requested member table".into());
+    }
+    Ok(out)
+}
+
 /// One `[u32 usize][zlib]` chunk of a chunked OBPK payload.
 #[derive(Debug, Clone, Copy)]
 pub struct Chunk {

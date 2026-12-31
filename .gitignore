@@ -4,6 +4,7 @@ __pycache__/
 # Local game install and bulky asset payloads
 /Game/
 /mods/cj-textures/payloads/
+/mods/hd-example/payloads/
 
 # AI/agent tooling and local session notes
 /AGENTS.md

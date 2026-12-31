@@ -1,0 +1,5 @@
+name = "HD texture example: Tri-Stone town, 1024 -> 2048 glyph stone (zone01_town slot 10)"
+
+[[asset]]
+asset = "world/environments/Zone_01/zone01_town"
+file = "payloads/zone01_town.obpk"

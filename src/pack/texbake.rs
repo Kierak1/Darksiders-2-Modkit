@@ -270,6 +270,38 @@ pub fn bake(rgba: &[u8], stock: &[u8], fill: Option<[u8; 4]>) -> Result<Vec<u8>>
     Ok(out)
 }
 
+/// Bake `rgba` into a DDS of the stock's format at new dimensions, updating
+/// the header's dimensions, top-mip linear size and full mip count.
+pub fn bake_resized(rgba: &[u8], stock: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
+    let info = dds_info(stock)?;
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return Err("bad DDS target dimensions".into());
+    }
+    let pixels = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("DDS target size overflow")?;
+    if rgba.len() < pixels {
+        return Err("rgba smaller than the target texture".into());
+    }
+    let data = &rgba[..pixels];
+    if !info.bc3 && data.chunks(4).any(|pixel| pixel[3] < 255) {
+        return Err(
+            "DXT1 cannot store alpha; use an opaque image or import into a DXT5 slot".into(),
+        );
+    }
+    let mips = (usize::BITS - width.max(height).leading_zeros()) as usize;
+    let block = if info.bc3 { 16 } else { 8 };
+    let linear = width.div_ceil(4) * height.div_ceil(4) * block;
+    let mut header = stock[..info.header_len].to_vec();
+    header[12..16].copy_from_slice(&(height as u32).to_le_bytes());
+    header[16..20].copy_from_slice(&(width as u32).to_le_bytes());
+    header[20..24].copy_from_slice(&(linear as u32).to_le_bytes());
+    header[28..32].copy_from_slice(&(mips as u32).to_le_bytes());
+    header.extend_from_slice(&encode_mips(data, width, height, mips, info.bc3));
+    Ok(header)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +312,26 @@ mod tests {
         let b = encode_bc1_block(&px);
         let c0 = u16::from_le_bytes([b[0], b[1]]);
         assert_eq!(expand565(c0), [255, 0, 0]);
+    }
+
+    #[test]
+    fn bake_resized_updates_header_and_full_mip_chain() {
+        let mut stock = vec![0u8; 128];
+        stock[0..4].copy_from_slice(b"DDS ");
+        stock[12..16].copy_from_slice(&4u32.to_le_bytes());
+        stock[16..20].copy_from_slice(&4u32.to_le_bytes());
+        stock[28..32].copy_from_slice(&1u32.to_le_bytes());
+        stock[80..84].copy_from_slice(&0x4u32.to_le_bytes());
+        stock[84..88].copy_from_slice(b"DXT1");
+        let rgba = [200u8, 200, 200, 255].repeat(8 * 8);
+        let baked = bake_resized(&rgba, &stock, 8, 8).unwrap();
+        assert_eq!(u32::from_le_bytes(baked[12..16].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(baked[16..20].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(baked[20..24].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(baked[28..32].try_into().unwrap()), 4);
+        // 8x8, 4x4, 2x2, 1x1 blocks: 4+1+1+1 DXT1 blocks at 8 bytes each.
+        assert_eq!(baked.len(), 128 + 7 * 8);
+        assert_eq!(target_dimensions(&baked).unwrap(), (8, 8));
     }
 
     #[test]

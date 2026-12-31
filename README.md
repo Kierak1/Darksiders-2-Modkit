@@ -71,6 +71,8 @@ cargo run --release -- head-remap media/_modkit_work/death.dec media/_modkit_wor
 cargo run --release -- dds-extract media/_modkit_work/armor.dec media/_modkit_work/armor_textures
 cargo run --release -- dds-inject  media/_modkit_work/armor.dec media/_modkit_work/armor_textures
 cargo run --release -- tex-bake stock.dds out.dds atlas.rgba      # or: --fill 128,128,255
+cargo run --release -- tex-bake stock.dds out.dds atlas.rgba 2048 2048  # bake at a new size (DXT1/DXT5)
+cargo run --release -- tex-rebuild world/environments/Zone_01/zone01_town 10 t10_2048.dds out.obpk  # resized texture -> rebuilt OBPK (no game write)
 cargo run --release --bin ds2-modkit-gui   # graphical toolkit
 cargo run --release -- world-dump            # worlds.bin + worldnodes64 overview
 cargo run --release -- world-show z2_world   # world tree (regions/sky)
@@ -130,8 +132,12 @@ image...** from PNG/JPEG/TGA/BMP/DDS. Import bakes the image into that existing
 slot, rebuilds and verifies the OBPK, replaces the asset in its pak, and keeps
 backups. Replacements are supported for DXT1/DXT5 slots; other layouts are
 preview/export only. Transparent images are refused for DXT1 (use a DXT5 slot)
-because DXT1 cannot preserve that alpha. This edits existing texture slots,
-not new game resources.
+because DXT1 cannot preserve that alpha. The CLI `tex-bake` can bake an RGBA
+dump into a DXT1/DXT5 DDS at new power-of-two dimensions (full mip chain), and
+`tex-rebuild` puts such a DDS into an existing slot while resizing the OBPK
+member table (single-stream and chunk-per-member packs) and verifying the
+result decodes back. The Textures tab still writes same-size slots only. This
+edits existing texture slots, not new game resources.
 
 The **Resources tab** reads named OBPK member tables (both single-stream and
 chunk-per-member packs), filters by name/type and extracts the selected member

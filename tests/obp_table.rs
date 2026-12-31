@@ -1,5 +1,5 @@
 use ds2_modkit::pack::obp_table::{self, Member, Table, Variant};
-use ds2_modkit::pack::{manifest, upak};
+use ds2_modkit::pack::{dds, manifest, texbake, texture_edit, upak};
 use std::path::{Path, PathBuf};
 
 const PAYLOAD_OFFSET: usize = 512;
@@ -767,6 +767,150 @@ fn real_map_room_without_names_gets_synthetic_names() {
         obp_table::safe_relative_path(&obp_table::member_file_name(&table.members[18])).unwrap(),
         PathBuf::from("archivo_00018.bin")
     );
+}
+
+#[test]
+fn repack_resized_roundtrips_grown_members_in_both_variants() {
+    use ds2_modkit::pack::obpk;
+
+    for variant in [0u8, 1] {
+        let first = pattern(4096, 1);
+        let second = pattern(9000, 2);
+        let third = b"BOD\xfd\x04".to_vec();
+        let members = vec![
+            (6u32, b"texture".as_slice(), first.clone()),
+            (6, b"texture2".as_slice(), second.clone()),
+            (0, b"bod".as_slice(), third.clone()),
+        ];
+        let stock = make_obp(&members, true, variant);
+        let table = obp_table::parse(&stock).unwrap();
+
+        let mut grown = first.clone();
+        grown.extend(std::iter::repeat_n(0xABu8, 12_345));
+        let payload: Vec<u8> = grown.iter().chain(&second).chain(&third).copied().collect();
+        let rebuilt = obpk::repack_resized(&stock, &payload, &[(0, grown.len())]).unwrap();
+
+        let reparsed = obp_table::parse(&rebuilt).unwrap();
+        assert_eq!(reparsed.variant, table.variant);
+        assert_eq!(reparsed.members.len(), 3);
+        assert_eq!(reparsed.members[0].size, grown.len() as u64);
+        assert_eq!(reparsed.members[0].name, "texture");
+        assert_eq!(reparsed.members[1].size, second.len() as u64);
+        assert_eq!(reparsed.members[2].size, third.len() as u64);
+        assert_eq!(reparsed.unpacked_size, payload.len() as u64);
+        for (index, expected) in [&grown, &second, &third].into_iter().enumerate() {
+            let got = obp_table::extract_member(&rebuilt, &reparsed, index).unwrap();
+            assert_eq!(&got, expected, "variant {variant} member {index}");
+        }
+
+        // Unchanged members keep their exact compressed bytes in chunked packs.
+        if variant == 1 {
+            let old_chunks = obpk::scan_chunks(&stock).unwrap();
+            let new_chunks = obpk::scan_chunks(&rebuilt).unwrap();
+            assert_eq!(old_chunks.len(), 3);
+            assert_eq!(new_chunks.len(), 3);
+            for index in [1usize, 2] {
+                let old = old_chunks[index];
+                let new = new_chunks[index];
+                assert_eq!(
+                    &stock[old.pos + 4..old.pos + 4 + old.csize],
+                    &rebuilt[new.pos + 4..new.pos + 4 + new.csize]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn repack_resized_rejects_a_payload_that_does_not_match_the_member_table() {
+    use ds2_modkit::pack::obpk;
+
+    let members = vec![(6u32, b"texture".as_slice(), pattern(1000, 1))];
+    let stock = make_obp(&members, true, 0);
+    let payload = pattern(1000, 1);
+    assert!(obpk::repack_resized(&stock, &payload[..999], &[]).is_err());
+    assert!(obpk::repack_resized(&stock, &payload, &[(0, 999)]).is_err());
+    assert!(obpk::repack_resized(&stock, &payload, &[(1, 1000)]).is_err());
+}
+
+fn dds_stock(fourcc: &[u8; 4], width: usize, height: usize) -> Vec<u8> {
+    let block = if fourcc == b"DXT1" { 8 } else { 16 };
+    let mips = usize::BITS - width.max(height).leading_zeros();
+    let (mut w, mut h, mut total) = (width, height, 0usize);
+    for _ in 0..mips {
+        total += w.div_ceil(4) * h.div_ceil(4) * block;
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    let mut dds = vec![0u8; 128 + total];
+    dds[0..4].copy_from_slice(b"DDS ");
+    dds[12..16].copy_from_slice(&(height as u32).to_le_bytes());
+    dds[16..20].copy_from_slice(&(width as u32).to_le_bytes());
+    dds[28..32].copy_from_slice(&(mips as u32).to_le_bytes());
+    dds[80..84].copy_from_slice(&0x4u32.to_le_bytes());
+    dds[84..88].copy_from_slice(fourcc);
+    dds
+}
+
+#[test]
+fn rebuild_obpk_with_texture_grows_a_slot_in_both_variants() {
+    for variant in [0u8, 1] {
+        let stock_dds = dds_stock(b"DXT1", 4, 4);
+        let baked_stock =
+            texbake::bake(&[30u8, 100, 200, 255].repeat(16), &stock_dds, None).unwrap();
+        let other = pattern(777, 5);
+        let members = vec![
+            (0u32, b"bod".as_slice(), other.clone()),
+            (6, b"texture".as_slice(), baked_stock.clone()),
+            (0, b"bod2".as_slice(), b"tail".to_vec()),
+        ];
+        let stock = make_obp(&members, true, variant);
+        let payload: Vec<u8> = other
+            .iter()
+            .chain(&baked_stock)
+            .chain(b"tail")
+            .copied()
+            .collect();
+        let bigger =
+            texbake::bake_resized(&[10u8, 200, 40, 255].repeat(64), &stock_dds, 8, 8).unwrap();
+
+        let rebuilt =
+            texture_edit::rebuild_obpk_with_texture(&stock, &payload, 0, &bigger).unwrap();
+        let table = obp_table::parse(&rebuilt).unwrap();
+        assert_eq!(table.variant, obp_table::parse(&stock).unwrap().variant);
+        assert_eq!(table.members.len(), 3);
+        assert_eq!(table.members[1].size, bigger.len() as u64);
+        assert_eq!(table.members[0].size, other.len() as u64);
+        assert_eq!(table.members[2].size, 4);
+        assert_eq!(
+            obp_table::extract_member(&rebuilt, &table, 1).unwrap(),
+            bigger
+        );
+        assert_eq!(
+            obp_table::extract_member(&rebuilt, &table, 0).unwrap(),
+            other
+        );
+        assert_eq!(
+            obp_table::extract_member(&rebuilt, &table, 2).unwrap(),
+            b"tail"
+        );
+        let (w, h, px) = dds::decode(&bigger).unwrap();
+        assert_eq!((w, h), (8, 8));
+        assert!(px.iter().all(|p| p[1] > 150));
+
+        // DXT5 into a DXT1 slot, or a DDS with a bad length, is refused.
+        let dxt5_stock = dds_stock(b"DXT5", 8, 8);
+        let wrong = texbake::bake_resized(&[0u8; 8 * 8 * 4], &dxt5_stock, 8, 8).unwrap();
+        assert!(texture_edit::rebuild_obpk_with_texture(&stock, &payload, 0, &wrong).is_err());
+        assert!(texture_edit::rebuild_obpk_with_texture(&stock, &payload, 1, &bigger).is_err());
+        assert!(texture_edit::rebuild_obpk_with_texture(
+            &stock,
+            &payload,
+            0,
+            &bigger[..bigger.len() - 1]
+        )
+        .is_err());
+    }
 }
 
 #[test]
